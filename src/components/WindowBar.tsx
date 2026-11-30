@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Columns2, GitBranch, PanelLeft, Rows2, Settings } from "lucide-react";
+import { useWindowFullscreen } from "../hooks/useWindowFullscreen";
 import { norm } from "../lib/api";
 import type { LayoutNode, PresetLayout } from "../lib/layout";
 import { ContextMenu } from "./Dialogs";
@@ -39,6 +40,7 @@ type Props = {
 };
 
 export default function WindowBar({ root, branch, error, layout, sidebarOpen, ready, onToggleSidebar, onPickFolder, onOpenFolder, onLayout, onToggleSplit, onSettings, beforeRestart }: Props) {
+  useWindowFullscreen();
   const [recent, setRecent] = useState<string[] | null>(null);
   const [layoutMenu, setLayoutMenu] = useState<{ x: number; y: number } | null>(null);
   const folderMenu = useRef<HTMLDivElement>(null);

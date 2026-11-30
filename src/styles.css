@@ -96,6 +96,8 @@ input:not(.tree-input, .find-bar input, .cm-textfield):focus-visible, textarea:f
   user-select: none;
 }
 .window-controls-space { flex: 0 0 76px; align-self: stretch; }
+.is-fullscreen .toolbar { padding-left: 10px; }
+.is-fullscreen .window-controls-space { display: none; }
 .toolbar .spacer { min-width: 20px; align-self: stretch; }
 .spacer { flex: 1; }
 .toolbar-icon { display: grid; place-items: center; flex: 0 0 28px; height: 28px; }
