@@ -1,6 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Group, Panel, Separator, type PanelImperativeHandle } from "react-resizable-panels";
-import FileTree, { ExplorerControls } from "./components/FileTree";
+import FileTree, { ExplorerControls, type FileTreeHandle } from "./components/FileTree";
 import FolderSearch from "./components/FolderSearch";
 import Pane, { type PaneOutline } from "./components/Pane";
 import Outline from "./components/Outline";
@@ -20,7 +20,11 @@ import { useFileOpen, useWindowTitle } from "./hooks/useWindowEvents";
 import { useWorkspace, useWorkspaceDrop } from "./hooks/useWorkspace";
 import { useDragPos, useDrag } from "./lib/dnd";
 import { type LayoutNode } from "./lib/layout";
+import { clampSidebarWidth, PANES_MIN_WIDTH, restoreSidebarLayout, SIDEBAR_MIN_WIDTH, sidebarMaxWidth } from "./lib/sidebarWidth";
 import { type ViewMode, activeTab, emptyPane, textFormat } from "./lib/tabs";
+
+const SIDEBAR_SEPARATOR_WIDTH = 1;
+const SIDEBAR_DEFAULT_WIDTH = 264;
 
 export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -28,7 +32,14 @@ export default function App() {
   const { settings, update: updateSettings } = useSettings();
   const [outline, setOutline] = useState<PaneOutline>();
   const { ask, dialog } = useUnsavedDialog();
+  const mainGroup = useRef<HTMLDivElement>(null);
   const sidebarPanel = useRef<PanelImperativeHandle>(null);
+  // 折りたたむ前の幅。maxSize が変わるとライブラリが覚えた幅は消えるので、自分で覚えておく
+  const lastSidebarWidth = useRef(SIDEBAR_DEFAULT_WIDTH);
+  const fileTree = useRef<FileTreeHandle>(null);
+  const [measuredGroupWidth, setGroupWidth] = useState<number>();
+  const groupWidth = measuredGroupWidth ?? window.innerWidth;
+  const sidebarMax = sidebarMaxWidth(groupWidth);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
 
@@ -58,14 +69,29 @@ export default function App() {
   useShortcuts(workspace, paneActions, actions, updateSettings, setSettingsOpen, setError);
 
   useEffect(() => {
+    const group = mainGroup.current;
+    if (!group) return;
+    const observer = new ResizeObserver(() => setGroupWidth(group.clientWidth));
+    observer.observe(group);
+    return () => observer.disconnect();
+  }, [ready]);
+
+  const resizeSidebar = useCallback((width: number) => {
+    const group = mainGroup.current;
+    if (!group) return;
+    const available = group.clientWidth - SIDEBAR_SEPARATOR_WIDTH;
+    sidebarPanel.current?.resize(clampSidebarWidth(width, sidebarMaxWidth(group.clientWidth), available));
+  }, []);
+
+  useEffect(() => {
     if (!searchOpen) return;
-    sidebarPanel.current?.expand();
+    if (sidebarPanel.current?.isCollapsed()) resizeSidebar(lastSidebarWidth.current);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !document.querySelector("dialog[open]")) closeSearch();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [searchOpen, ready, closeSearch]);
+  }, [searchOpen, ready, closeSearch, resizeSidebar]);
 
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
@@ -158,7 +184,7 @@ export default function App() {
         ready={ready}
         onToggleSidebar={() => {
           const panel = sidebarPanel.current;
-          if (panel?.isCollapsed()) panel.expand();
+          if (panel?.isCollapsed()) resizeSidebar(lastSidebarWidth.current);
           else panel?.collapse();
         }}
         onPickFolder={pickFolder}
@@ -173,19 +199,24 @@ export default function App() {
         <Group
           orientation="horizontal"
           className="main"
-          defaultLayout={sidebarLayout.current}
+          elementRef={mainGroup}
+          defaultLayout={restoreSidebarLayout(sidebarLayout.current, sidebarMax, groupWidth - SIDEBAR_SEPARATOR_WIDTH)}
           onLayoutChanged={(l) => {
             sidebarLayout.current = l;
             schedulePersist();
           }}
         >
-          <Panel id="sidebar" defaultSize={264} minSize={248} maxSize={280} groupResizeBehavior="preserve-pixel-size" collapsible panelRef={sidebarPanel}
-            onResize={(size) => setSidebarOpen(size.asPercentage > 0)}>
+          <Panel id="sidebar" defaultSize={SIDEBAR_DEFAULT_WIDTH} minSize={SIDEBAR_MIN_WIDTH} maxSize={sidebarMax} groupResizeBehavior="preserve-pixel-size" collapsible panelRef={sidebarPanel}
+            onResize={(size) => {
+              if (size.inPixels > 0) lastSidebarWidth.current = size.inPixels;
+              setSidebarOpen(size.asPercentage > 0);
+            }}>
             <aside className="sidebar">
               <div className="sidebar-explorer" inert={searchOpen}>
                 {root ? (
                   <FileTree
                     key={root}
+                    ref={fileTree}
                     root={root}
                     entries={tree}
                     openPaths={visiblePaths}
@@ -215,8 +246,13 @@ export default function App() {
               )}
             </aside>
           </Panel>
-          <Separator className="sep" />
-          <Panel id="panes" minSize={240}>
+          <Separator className="sep" disableDoubleClick
+            onDoubleClick={() => {
+              // フォルダを開いていないときは何もしない
+              const width = fileTree.current?.measureWidth();
+              if (width) resizeSidebar(width);
+            }} />
+          <Panel id="panes" minSize={PANES_MIN_WIDTH}>
             {renderNode(ws.layout)}
           </Panel>
         </Group>

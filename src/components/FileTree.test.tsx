@@ -1,17 +1,17 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Entry } from "../lib/api";
-import FileTree from "./FileTree";
+import FileTree, { type FileTreeHandle } from "./FileTree";
 
-const { scrollToIndex } = vi.hoisted(() => ({ scrollToIndex: vi.fn() }));
+const { scrollToIndex, renderedCount } = vi.hoisted(() => ({ scrollToIndex: vi.fn(), renderedCount: { current: Infinity } }));
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count, getItemKey }: { count: number; getItemKey: (index: number) => string }) => ({
     scrollToIndex,
     getTotalSize: () => count * 28,
-    getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: getItemKey(index), start: index * 28 })),
+    getVirtualItems: () => Array.from({ length: Math.min(count, renderedCount.current) }, (_, index) => ({ index, key: getItemKey(index), start: index * 28 })),
   }),
 }));
 
@@ -27,8 +27,8 @@ describe("ファイルツリーの選択同期", () => {
   let host: HTMLDivElement;
   let view: Root;
 
-  function show(activePath: string, tree = entries) {
-    act(() => view.render(<FileTree root="/w" entries={tree} activePath={activePath} openPaths={[]}
+  function show(activePath?: string, tree = entries, ref?: React.Ref<FileTreeHandle>) {
+    act(() => view.render(<FileTree ref={ref} root="/w" entries={tree} activePath={activePath} openPaths={[]}
       onOpen={onOpen} onLoadDirectory={onLoadDirectory} onChanged={noop} onRenamed={noop} onError={noop} git={{ get: () => undefined }} />));
   }
 
@@ -45,6 +45,8 @@ describe("ファイルツリーの選択同期", () => {
   afterEach(() => {
     act(() => view.unmount());
     host.remove();
+    renderedCount.current = Infinity;
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -90,5 +92,20 @@ describe("ファイルツリーの選択同期", () => {
       row.dispatchEvent(new MouseEvent("click", { detail: 2, bubbles: true }));
     });
     expect(onOpen.mock.calls).toEqual([[a.path, false, false], [a.path, false, false, "pin"]]);
+  });
+
+  it("自動調整は画面外の行も測り、閉じたフォルダの中身は含めない", () => {
+    const measureText = vi.fn((s: string) => ({ width: s.length * 10 }));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ measureText } as unknown as CanvasRenderingContext2D);
+    const ref = createRef<FileTreeHandle>();
+    const long = { ...a, name: "long-file-name.md", path: "/w/docs/long-file-name.md" };
+    const closed = { ...folder, name: "closed", path: "/w/docs/closed", children: [{ ...b, name: "hidden" }] };
+    renderedCount.current = 1;
+    show(undefined, [{ ...folder, children: [long, closed] }], ref);
+
+    expect(tree().querySelector(".tree-name")?.getAttribute("title")).toBe(folder.name);
+    expect(tree().textContent).toBe(folder.name);
+    expect(ref.current?.measureWidth()).toBe(long.name.length * 10 + 79);
+    expect(measureText).not.toHaveBeenCalledWith("hidden");
   });
 });
