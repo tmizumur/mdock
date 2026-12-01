@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { beginDrag } from "../lib/dnd";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -6,10 +6,12 @@ import { ChevronRight, ChevronsDownUp, FilePlus, FolderPlus } from "lucide-react
 import { Entry, copyText, createEntry, dirname, isMarkdown, norm, renameEntry, trashEntry } from "../lib/api";
 import { type Creating, type Row, isFolderOpen, treeRows } from "../lib/fileTree";
 import { TreeIcon, fileIcon, folderIcon } from "../lib/fileIcons";
+import { treeRowPadding, treeRowWidth } from "../lib/sidebarWidth";
 import { ContextMenu, type MenuItem } from "./Dialogs";
 import type { GitLookup, GitMark } from "../lib/git";
 
 type Props = {
+  ref?: Ref<FileTreeHandle>;
   root: string;
   entries: Entry[];
   openPaths: string[];
@@ -25,6 +27,8 @@ type Props = {
   /** git の変更状態（リポジトリでない・設定でオフのときは何も返さない） */
   git: GitLookup;
 };
+
+export type FileTreeHandle = { measureWidth: () => number };
 
 const ROW_H = 28;
 
@@ -54,7 +58,7 @@ export function ExplorerControls({ onCreate, onCollapse }: {
  * ファイルツリー。展開している行を平らなリストにして、見えている行だけ描く（1万ファイルでも軽い）。
  * ↑↓ で移動、→← で開閉、Enter で開く。右クリックでファイル操作。
  */
-export default function FileTree({ root, entries, openPaths, activePath, onOpen, onLoadDirectory, onChanged, onRenamed, onError, git }: Props) {
+export default function FileTree({ ref, root, entries, openPaths, activePath, onOpen, onLoadDirectory, onChanged, onRenamed, onError, git }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const [expandTop, setExpandTop] = useState(true);
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -71,6 +75,37 @@ export default function FileTree({ root, entries, openPaths, activePath, onOpen,
     () => treeRows(entries, root, { open, expandTop, creating }),
     [entries, root, open, expandTop, creating],
   );
+
+  useImperativeHandle(ref, () => ({
+    measureWidth() {
+      const tree = scroller.current;
+      if (!tree) return 0;
+      const ctx = document.createElement("canvas").getContext("2d");
+      if (!ctx) return 0;
+      // .tree-name の継承元。折りたたみ中も、描画されていない行を同じフォントで測る。
+      const { fontStyle, fontWeight, fontSize, fontFamily } = getComputedStyle(tree);
+      const measure = (name: string, weight: string, size: string) => {
+        ctx.font = `${fontStyle} ${weight} ${size} ${fontFamily}`;
+        // 画面では続く空白は 1 つにまとまる
+        return ctx.measureText(name.replace(/\s+/g, " ")).width;
+      };
+      let widest = 0;
+      for (const row of rows) {
+        if (row.kind !== "entry") continue;
+        const { name, path, is_dir: isDir } = row.entry;
+        const bold = path === selected || (!isDir && openPaths.includes(path));
+        const status = git.get(path);
+        let statusWidth = 0;
+        if (status && status.mark !== "I") {
+          // 点は幅 6px と右余白 3px。文字バッジには左余白 6px がある。
+          statusWidth = isDir || status.folder ? 9 : 6 + measure(gitBadge(status.mark), "600", "11px");
+        }
+        const nameWidth = measure(name, bold ? "600" : fontWeight, fontSize);
+        widest = Math.max(widest, treeRowWidth(nameWidth, row.depth, isDir, statusWidth));
+      }
+      return Math.ceil(widest + treeScrollbarWidth(tree));
+    },
+  }), [git, openPaths, rows, selected]);
 
   const virt = useVirtualizer({
     count: rows.length,
@@ -330,6 +365,18 @@ export default function FileTree({ root, entries, openPaths, activePath, onOpen,
 }
 
 const GIT_TITLE: Record<GitMark, string> = { M: "変更あり", A: "追加（ステージ済み）・名前変更", U: "未追跡", C: "競合", I: "無視（.gitignore）" };
+const gitBadge = (mark: GitMark) => mark === "C" ? "!" : mark === "A" ? "U" : mark;
+
+function treeScrollbarWidth(tree: HTMLDivElement) {
+  if (tree.offsetWidth || tree.scrollHeight <= tree.clientHeight) return tree.offsetWidth - tree.clientWidth;
+  // 折りたたみ中はツリーの幅が 0 なので、同じスタイルのスクロールバーを測る。
+  const probe = document.createElement("div");
+  probe.style.cssText = "position: fixed; visibility: hidden; width: 100px; height: 0; overflow-y: scroll";
+  tree.append(probe);
+  const width = probe.offsetWidth - probe.clientWidth;
+  probe.remove();
+  return width;
+}
 
 const Row = memo(function Row({
   entry,
@@ -352,7 +399,7 @@ const Row = memo(function Row({
   onClick: (ev: React.MouseEvent) => void;
   onContextMenu: (ev: React.MouseEvent) => void;
 }) {
-  const pad = 8 + depth * 14;
+  const pad = treeRowPadding(depth, entry.is_dir);
   const gitCls = gitMark ? `git-${gitMark}` : "";
   // 右端の印: ファイルは M / U / !、変更を含むフォルダは点（無視されたものは薄くするだけ）
   const gitEnd =
@@ -360,7 +407,7 @@ const Row = memo(function Row({
       <span className="git-dot" title={gitFolder ? "中に変更があります" : GIT_TITLE[gitMark]} />
     ) : (
       <span className="git-badge" title={GIT_TITLE[gitMark]}>
-        {gitMark === "C" ? "!" : gitMark === "A" ? "U" : gitMark}
+        {gitBadge(gitMark)}
       </span>
     );
   if (entry.is_dir) {
@@ -376,7 +423,7 @@ const Row = memo(function Row({
       >
         <ChevronRight className="chev" size={10} aria-hidden="true" />
         <TreeIcon icon={folderIcon(expanded)} />
-        <span className="tree-name">{entry.name}</span>
+        <span className="tree-name" title={entry.name}>{entry.name}</span>
         {gitEnd}
       </div>
     );
@@ -386,14 +433,14 @@ const Row = memo(function Row({
       className={`tree-row file ${active ? "active" : ""} ${selected ? "selected" : ""} ${isMarkdown(entry.name) ? "" : "dim"} ${gitCls}`}
       role="treeitem"
       aria-selected={selected}
-      style={{ paddingLeft: pad + 16 }}
+      style={{ paddingLeft: pad }}
       title="クリックで開く / ⌘+クリックで隣のペイン / ⌥+クリックで新しいタブ / ペインへドラッグ（端に落とすと分割）"
       onPointerDown={(e) => beginDrag(e, { kind: "file", path: entry.path, title: entry.name })}
       onClick={onClick}
       onContextMenu={onContextMenu}
     >
       <TreeIcon icon={fileIcon(entry.name)} />
-      <span className="tree-name">{entry.name}</span>
+      <span className="tree-name" title={entry.name}>{entry.name}</span>
       {gitEnd}
     </div>
   );
@@ -435,7 +482,7 @@ function NameInput({
     else onCancel();
   };
   return (
-    <div className="tree-row editing" style={{ paddingLeft: 8 + depth * 14 + (isDir ? 0 : 16) }}>
+    <div className="tree-row editing" style={{ paddingLeft: treeRowPadding(depth, isDir) }}>
       {isDir && <span className="chev">▸</span>}
       <TreeIcon icon={isDir ? folderIcon(false) : fileIcon(name ?? "a.md")} />
       <input
