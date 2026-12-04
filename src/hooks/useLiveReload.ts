@@ -101,7 +101,7 @@ export function useLiveReload(
               const previous = t.reads?.[side];
               const force = forced.has(path) || undefined;
               if (!result || prior[side] !== path || prior[key] !== t[key] || prior.reads?.[side] !== previous) continue;
-              if (result.info || previous?.error || result.error.code === "large_file" || result.error.code === "too_large") {
+              if (result.info || previous?.error || result.error.code === "not_found" || result.error.code === "large_file" || result.error.code === "too_large") {
                 next = receiveDiffText(next, side, result, result.info ? force : previous?.force);
               }
             }

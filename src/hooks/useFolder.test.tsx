@@ -30,7 +30,7 @@ const archive: Entry = { path: dir, name: "archive", is_dir: true, children: [] 
 const shallow = [{ ...branch, children: [{ ...archive, loaded: false }] }];
 const full = [{ ...branch, children: [archive] }];
 const ws: Workspace = { layout: { type: "pane", id: "p0" }, panes: {} };
-const workspace = { ws, wsRef: { current: ws }, apply: vi.fn(), confirmDirty: vi.fn(async () => true), clearTabs: vi.fn() };
+const workspace = { ws, wsRef: { current: ws }, apply: vi.fn(), confirmDirty: vi.fn(async () => "save" as const), clearTabs: vi.fn() };
 const setError = vi.fn();
 
 function pendingTree() {

@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { saveWindowState, StateFlags } from "@tauri-apps/plugin-window-state";
-import { type useUnsavedDialog } from "../components/Dialogs";
-import { cancelQuit, saveSession } from "../lib/api";
+import { exitWindowReady, registerExitListener, saveSession } from "../lib/api";
 import { leaves } from "../lib/layout";
 import { restorePane, restoreSession, saveTabState } from "../lib/session";
-import { type PaneState, type Session, emptyPane, isDirty, tabTitle } from "../lib/tabs";
-import { allTabs, mapPanes } from "../lib/workspace";
+import { type PaneState, type Session, emptyPane, isDirty } from "../lib/tabs";
+import { allTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
 import { type useWorkspace } from "./useWorkspace";
 
@@ -46,18 +45,24 @@ export function useRestoreSession(
 export function usePersist(
   { ready, sidebarLayout }: ReturnType<typeof useRestoreSession>,
   { root, rootRef }: Pick<ReturnType<typeof useFolder>, "root" | "rootRef">,
-  { activeIdx, activeRef, apply, saveTab, scrolls, ws, wsRef }:
-    Pick<ReturnType<typeof useWorkspace>, "activeIdx" | "activeRef" | "apply" | "saveTab" | "scrolls" | "ws" | "wsRef">,
-  ask: ReturnType<typeof useUnsavedDialog>["ask"],
+  { activeIdx, activeRef, confirmDirty, scrolls, ws, wsRef }:
+    Pick<ReturnType<typeof useWorkspace>, "activeIdx" | "activeRef" | "confirmDirty" | "scrolls" | "ws" | "wsRef">,
+  setError: (error: string) => void,
 ) {
-  // 状態をファイルに保存（変更から少し待ってまとめて書く）
+  const [exiting, setExiting] = useState(false);
+  const exitRequest = useRef<"window" | "app" | null>(null);
   const saveTimer = useRef<number | undefined>(undefined);
-  const persist = useCallback(() => {
+  const lastWrite = useRef(Promise.resolve());
+  const persist = useCallback((discardDrafts = false) => {
     const w = wsRef.current;
     const panes: Session["panes"] = {};
     for (const id of leaves(w.layout)) {
       const p = w.panes[id] ?? emptyPane();
-      panes[id] = { tabs: p.tabs.map((t) => saveTabState(t, scrolls.current.get(t.id) ?? 0)), active: p.active };
+      panes[id] = { active: p.active, tabs: p.tabs.map((t) => {
+        // 「保存しない」でも、別ウインドウでのキャンセルや更新失敗に備えて画面の下書きは残す。
+        const tab = discardDrafts && t.kind === "doc" ? { ...t, content: t.saved, bom: t.savedBom ?? t.bom, savedBom: undefined } : t;
+        return saveTabState(tab, scrolls.current.get(t.id) ?? 0);
+      }) };
     }
     const s: Session = {
       version: 4,
@@ -67,57 +72,78 @@ export function usePersist(
       activePane: activeRef.current,
       ...(sidebarLayout.current ? { sidebar: sidebarLayout.current } : {}),
     };
-    return saveSession(JSON.stringify(s)).catch((e) => console.warn("save session", e));
+    // 先に始まった自動保存が、終了直前の書き出しを上書きしないようにする。
+    const write = lastWrite.current.then(() => saveSession(JSON.stringify(s)));
+    lastWrite.current = write.catch(() => {});
+    return write;
   }, [activeRef, rootRef, scrolls, sidebarLayout, wsRef]);
+
   const schedulePersist = useCallback(() => {
     window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(persist, 400);
+    if (!exitRequest.current) {
+      saveTimer.current = window.setTimeout(() => persist().catch((e) => console.warn("save session", e)), 400);
+    }
   }, [persist]);
 
   useEffect(() => {
     if (ready) schedulePersist();
+    return () => window.clearTimeout(saveTimer.current);
   }, [ready, root, ws, activeIdx, schedulePersist]);
 
-  const flush = useCallback(async () => {
-    window.clearTimeout(saveTimer.current);
-    await persist();
-    await saveWindowState(StateFlags.ALL).catch(() => {});
-  }, [persist]);
-
-  // 閉じるとき（⌘Q を含む）: 未保存の変更があれば「保存 / 保存しない / キャンセル」を確認してから閉じる
-  const onCloseRef = useRef<(ev: { preventDefault: () => void }) => Promise<void>>(async () => {});
-  onCloseRef.current = async (ev) => {
-    const dirty = allTabs(wsRef.current).filter(isDirty);
-    if (!dirty.length) {
-      await flush();
-      return;
-    }
-    ev.preventDefault();
-    const c = await ask(
-      dirty.length === 1 ? `「${tabTitle(dirty[0])}」の変更を保存しますか？` : `${dirty.length} 個のファイルに未保存の変更があります。保存しますか？`,
-      "保存しないと、変更は失われます。",
-    );
-    if (c === "cancel") {
-      cancelQuit().catch(() => {}); // ⌘Q の終了も取りやめる
-      return;
-    }
-    if (c === "save") {
-      for (const t of dirty)
-        if (!(await saveTab(t.id))) {
-          cancelQuit().catch(() => {});
-          return;
-        }
-    } else {
-      // 保存しない: 編集内容を捨ててから状態を書き出す（次に開いたとき復元しない）
-      apply((w) => mapPanes(w, (p) => ({ ...p, tabs: p.tabs.map((t) =>
-        t.kind === "doc" ? { ...t, content: t.saved, bom: t.savedBom ?? t.bom, savedBom: undefined } : t,
-      ) })));
-    }
-    await flush();
-    await getCurrentWindow().destroy();
+  const resume = () => {
+    exitRequest.current = null;
+    setExiting(false);
+    // 「保存しない」で書き出した場合も、終了を取り消したら下書きを再び復元対象にする。
+    persist().catch((e) => setError(`作業状態を保存できませんでした。 ${e}`));
   };
 
-  // ウィンドウを動かしたとき・閉じるときにも保存する
+  const prepare = async (request: "app" | "window") => {
+    if (!ready || exitRequest.current) return false;
+    exitRequest.current = request;
+    setExiting(true);
+    window.clearTimeout(saveTimer.current);
+    try {
+      const dirty = allTabs(wsRef.current).filter(isDirty);
+      const choice = await confirmDirty(dirty);
+      if (choice !== "cancel") {
+        // 確認中に別の下書きができていたら、その編集を捨てずに戻る。
+        const remaining = allTabs(wsRef.current).filter(isDirty);
+        if (remaining.every((t) => choice === "discard" && dirty.includes(t))) {
+          await persist(choice === "discard");
+          await saveWindowState(StateFlags.ALL).catch(() => {});
+          return true;
+        }
+        setError("確認中に未保存の変更がありました。もう一度お試しください。");
+      }
+    } catch (e) {
+      setError(`作業状態を保存できませんでした。 ${e}`);
+    }
+    resume();
+    return false;
+  };
+
+  const handlers = useRef({ prepare, resume, setError });
+  handlers.current = { prepare, resume, setError };
+  useEffect(() => {
+    if (!ready) return;
+    let active = true;
+    registerExitListener(async (event) => {
+      if (!active) return;
+      if (event === "resume") {
+        if (exitRequest.current === "app") handlers.current.resume();
+        return;
+      }
+      const approved = await handlers.current.prepare("app");
+      try {
+        await exitWindowReady(approved);
+      } catch (e) {
+        if (exitRequest.current === "app") handlers.current.resume();
+        handlers.current.setError(`終了の確認に失敗しました。 ${e}`);
+      }
+    }).catch((e) => handlers.current.setError(`終了の確認を準備できませんでした。 ${e}`));
+    return () => { active = false; };
+  }, [ready]);
+
   useEffect(() => {
     const win = getCurrentWindow();
     let t: number | undefined;
@@ -125,9 +151,22 @@ export function usePersist(
       window.clearTimeout(t);
       t = window.setTimeout(() => saveWindowState(StateFlags.ALL).catch(() => {}), 500);
     };
-    const uns = [win.onMoved(saveWin), win.onResized(saveWin), win.onCloseRequested((ev) => onCloseRef.current(ev))];
-    return () => uns.forEach((u) => u.then((f) => f()));
+    const uns = [win.onMoved(saveWin), win.onResized(saveWin), win.onCloseRequested(async (ev) => {
+      ev.preventDefault();
+      if (await handlers.current.prepare("window")) {
+        try {
+          await win.destroy();
+        } catch (e) {
+          handlers.current.resume();
+          handlers.current.setError(`ウインドウを閉じられませんでした。 ${e}`);
+        }
+      }
+    })];
+    return () => {
+      window.clearTimeout(t);
+      uns.forEach((u) => u.then((f) => f()));
+    };
   }, []);
 
-  return { schedulePersist, flush };
+  return { schedulePersist, exiting, exitRequest };
 }

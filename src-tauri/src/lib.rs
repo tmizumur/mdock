@@ -1,3 +1,4 @@
+mod exit;
 mod git;
 mod search;
 mod text_file;
@@ -9,12 +10,12 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
-use text_file::{DiskStamp, FileError, TextInfo};
+use text_file::{DiskStamp, ExpectedFile, FileError, TextInfo};
 
 /// フォルダツリーの1要素
 #[derive(Serialize)]
@@ -58,7 +59,8 @@ fn walk_dir(
     ancestors: &mut Vec<PathBuf>,
     max_depth: Option<usize>,
 ) -> Vec<Entry> {
-    if depth >= TREE_DEPTH || max_depth.is_some_and(|limit| depth >= limit) {
+    let limit = max_depth.unwrap_or(TREE_DEPTH).min(TREE_DEPTH);
+    if depth >= limit {
         return vec![];
     }
     let Ok(real) = dir.canonicalize() else {
@@ -87,9 +89,7 @@ fn walk_dir(
             if is_dir && SKIP_DIRS.contains(&name.as_str()) {
                 return None;
             }
-            let deferred = is_dir
-                && depth + 1 < TREE_DEPTH
-                && max_depth.is_some_and(|limit| depth + 1 >= limit);
+            let deferred = is_dir && depth + 1 >= limit;
             let children = if is_dir && !deferred {
                 walk_dir(&path, depth + 1, ancestors, max_depth)
             } else {
@@ -159,7 +159,6 @@ fn read_subtree(dir: &Path, root: &Path, max_depth: Option<usize>) -> Option<Vec
         .skip(1)
         .take_while(|p| p.starts_with(root))
         .collect();
-    let depth = parents.len();
     for parent in parents.into_iter().rev() {
         let real = parent.canonicalize().ok()?;
         if ancestors.contains(&real) {
@@ -167,8 +166,7 @@ fn read_subtree(dir: &Path, root: &Path, max_depth: Option<usize>) -> Option<Vec
         }
         ancestors.push(real);
     }
-    let limit = max_depth.map(|limit| depth.saturating_add(limit));
-    Some(walk_dir(dir, depth, &mut ancestors, limit))
+    Some(walk_dir(dir, 0, &mut ancestors, max_depth))
 }
 
 #[cfg(test)]
@@ -185,6 +183,40 @@ mod tests {
         let entries = walk(&root.0, 0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "note.md");
+    }
+
+    #[test]
+    fn rename_changes_case_without_replacing_a_distinct_entry() {
+        let root = super::text_file::tests::TempDir::new();
+        let from = root.0.join("a.md");
+        let to = root.0.join("A.md");
+        fs::write(&from, "source").unwrap();
+        if !to.exists() {
+            // 大文字小文字を区別するボリュームでは、両方のファイルを同時に作れる。
+            fs::write(&to, "destination").unwrap();
+            let error = super::rename_without_replacing(&from, &to).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+            assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
+            fs::remove_file(&to).unwrap();
+        }
+        super::rename_without_replacing(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "source");
+        let entry = fs::read_dir(&root.0).unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.file_name(), "A.md");
+    }
+
+    #[test]
+    fn rename_keeps_both_files_when_the_destination_exists() {
+        let root = super::text_file::tests::TempDir::new();
+        let from = root.0.join("a.md");
+        let to = root.0.join("b.md");
+        fs::write(&from, "source").unwrap();
+        fs::write(&to, "destination").unwrap();
+        let error = super::rename_without_replacing(&from, &to).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
     }
 
     #[test]
@@ -243,6 +275,24 @@ mod tests {
 
         let full = super::read_subtree(&dir, &root.0, None).unwrap();
         assert_eq!(full[0].children[0].children[0].name, "deep.md");
+    }
+
+    #[test]
+    fn folders_at_the_tree_depth_limit_can_be_expanded() {
+        let root = super::text_file::tests::TempDir::new();
+        let boundary = (0..super::TREE_DEPTH).fold(root.0.clone(), |dir, _| dir.join("nested"));
+        fs::create_dir_all(boundary.join("sub")).unwrap();
+        fs::write(boundary.join("sub/note.md"), "").unwrap();
+
+        let entries = walk(&root.0, 0);
+        let mut folder = &entries[0];
+        for _ in 1..super::TREE_DEPTH {
+            folder = &folder.children[0];
+        }
+        assert_eq!(folder.loaded, Some(false));
+        assert!(folder.children.is_empty());
+        let expanded = super::read_subtree(folder.path.as_ref(), &root.0, Some(2)).unwrap();
+        assert_eq!(expanded[0].children[0].name, "note.md");
     }
 
     #[test]
@@ -402,7 +452,7 @@ async fn write_text(
     content: String,
     encoding: Option<String>,
     bom: Option<bool>,
-    expected: Option<DiskStamp>,
+    expected: Option<ExpectedFile>,
 ) -> Result<DiskStamp, FileError> {
     tauri::async_runtime::spawn_blocking(move || {
         text_file::write(
@@ -578,13 +628,56 @@ fn rename_entry(
     if to == from {
         return Ok(to.to_string_lossy().to_string());
     }
-    // 大文字小文字だけの変更（a.md → A.md）は同じファイルとして扱われるので、存在確認をしない
-    let same_file = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
-    if to.exists() && !same_file {
-        return Err("同じ名前のファイルかフォルダがあります".into());
-    }
-    fs::rename(&from, &to).map_err(|e| e.to_string())?;
+    rename_without_replacing(&from, &to).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "同じ名前のファイルかフォルダがあります".to_owned(),
+        _ => error.to_string(),
+    })?;
     Ok(to.to_string_lossy().to_string())
+}
+
+/// 同じ項目の表記変更は許し、別の項目があれば名前変更と一体で拒否する。
+#[cfg(target_os = "macos")]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let old = CString::new(from.as_os_str().as_bytes())?;
+    let new = CString::new(to.as_os_str().as_bytes())?;
+    if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    #[cfg(target_os = "macos")]
+    match rename_exclusive(from, to) {
+        Err(error) if error.kind() == ErrorKind::Unsupported => {}
+        result => return result,
+    }
+
+    // 排他的な名前変更に未対応のファイルシステムでも、リンクを含めて既存の項目を保護する。
+    match fs::symlink_metadata(to) {
+        Ok(dest) => {
+            if from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase()
+                || !text_file::same_file(&fs::symlink_metadata(from)?, &dest)
+            {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            let parent = to.parent().ok_or(ErrorKind::InvalidInput)?;
+            for entry in fs::read_dir(parent)? {
+                if Some(entry?.file_name().as_os_str()) == to.file_name() {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(from, to)
 }
 
 /// ゴミ箱へ移動する（完全には削除しない）
@@ -825,15 +918,6 @@ fn save_window_list(app: &AppHandle, list: &[String]) {
     }
 }
 
-/// ⌘Q などで終了中か（終了で閉じたウィンドウは、次回も開き直すため一覧から消さない）
-#[derive(Default)]
-struct Quitting(AtomicBool);
-
-#[tauri::command]
-fn cancel_quit(quitting: State<Quitting>) {
-    quitting.0.store(false, Ordering::SeqCst);
-}
-
 fn create_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
     let mut cfg = app
         .config()
@@ -848,7 +932,9 @@ fn create_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
 }
 
 /// ⌘N: 新しいウィンドウを開く（ウィンドウごとに別のフォルダを開ける）
-fn new_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+fn new_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let state = app.state::<exit::ExitState>();
+    let _opening = state.opening()?;
     let label = format!(
         "w{}",
         std::time::SystemTime::now()
@@ -856,7 +942,7 @@ fn new_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    let w = create_window(app, &label)?;
+    let w = create_window(app, &label).map_err(|e| e.to_string())?;
     let mut list: Vec<String> = app.webview_windows().keys().cloned().collect();
     list.sort();
     save_window_list(app, &list);
@@ -866,7 +952,7 @@ fn new_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 // ウィンドウの作成は、同期コマンドの中だとデッドロックすることがあるので async にする
 #[tauri::command]
 async fn open_new_window(app: AppHandle) -> Result<(), String> {
-    new_window(&app).map(|_| ()).map_err(|e| e.to_string())
+    new_window(&app).map(|_| ())
 }
 
 /// 印刷（macOS の印刷ダイアログから PDF にも保存できる）
@@ -931,7 +1017,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .hide_others()
         .show_all()
         .separator()
-        .quit()
+        .item(
+            &MenuItemBuilder::with_id("quit", "Mdock を終了")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?,
+        )
         .build()?;
     let mut file = SubmenuBuilder::new(app, "ファイル");
     for &entry in FILE_ITEMS {
@@ -1037,7 +1127,7 @@ pub fn run() {
         .manage(WatchState::default())
         .manage(Roots::default())
         .manage(FolderSearches::default())
-        .manage(Quitting::default())
+        .manage(exit::ExitState::default())
         .manage(PendingOpen::default())
         .menu(build_menu)
         .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
@@ -1064,7 +1154,7 @@ pub fn run() {
                     generation.fetch_add(1, Ordering::Relaxed);
                 }
                 // 終了ではなくウィンドウを閉じただけなら、そのウィンドウは次回開き直さない（最後の1枚は残す）
-                if !app.state::<Quitting>().0.load(Ordering::SeqCst) {
+                if !app.state::<exit::ExitState>().destroyed(&label) {
                     let mut rest: Vec<String> = app
                         .webview_windows()
                         .keys()
@@ -1102,7 +1192,10 @@ pub fn run() {
             rename_entry,
             trash_entry,
             open_new_window,
-            cancel_quit,
+            exit::register_exit_listener,
+            exit::prepare_app_exit,
+            exit::exit_window_ready,
+            exit::cancel_app_exit,
             print_window,
             take_pending_opens,
             git_status
@@ -1110,19 +1203,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| match &event {
-            // ⌘Q で終了するとき: すぐには終わらず、各ウィンドウに「閉じる」を送る。
-            // 画面側で未保存の変更を確認し（保存 / 保存しない / キャンセル）、全部閉じたら終了する。
             tauri::RunEvent::ExitRequested { code, api, .. } => {
-                let windows = app.webview_windows();
-                if windows.is_empty() {
-                    return;
-                }
-                app.state::<Quitting>().0.store(true, Ordering::SeqCst);
-                if code.is_none() {
+                if !app.webview_windows().is_empty()
+                    && !app.state::<exit::ExitState>().allow_exit(*code)
+                {
                     api.prevent_exit();
-                    for w in windows.values() {
-                        let _ = w.close();
-                    }
+                    on_menu(app, "quit");
                 }
             }
             // Finder でダブルクリック・「このアプリで開く」・Dock へのドロップ

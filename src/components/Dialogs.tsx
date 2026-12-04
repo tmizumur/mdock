@@ -10,12 +10,17 @@ type Ask = { message: string; detail?: string; resolve: (c: UnsavedChoice) => vo
  */
 export function useUnsavedDialog() {
   const [state, setState] = useState<Ask | null>(null);
+  const pending = useRef(false);
   const ask = useCallback(
-    (message: string, detail?: string) =>
-      new Promise<UnsavedChoice>((resolve) => setState({ message, detail, resolve })),
+    (message: string, detail?: string) => {
+      if (pending.current) return Promise.resolve<UnsavedChoice>("cancel");
+      pending.current = true;
+      return new Promise<UnsavedChoice>((resolve) => setState({ message, detail, resolve }));
+    },
     [],
   );
   const finish = (c: UnsavedChoice) => {
+    pending.current = false;
     state?.resolve(c);
     setState(null);
   };

@@ -6,6 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type TextReadResult, readTextResult, writeText } from "../lib/api";
+import { restorePane } from "../lib/session";
 import { activeTab, isDirty, isPreview } from "../lib/tabs";
 import { useFolder } from "./useFolder";
 import { useLiveReload } from "./useLiveReload";
@@ -56,10 +57,10 @@ describe("ワークスペースの読み込みと保存", () => {
     return activeDoc().id;
   }
 
-  async function reloadFile(result: TextReadResult) {
+  async function reloadFile(result: TextReadResult, path = "/note.md") {
     vi.mocked(readTextResult).mockResolvedValue(result);
     const onChange = vi.mocked(listen).mock.calls[0][1];
-    await act(() => onChange({ id: 1, event: "fs-change", payload: { paths: ["/note.md"] } }));
+    await act(() => onChange({ id: 1, event: "fs-change", payload: { paths: [path] } }));
   }
 
   beforeEach(() => {
@@ -326,6 +327,59 @@ describe("ワークスペースの読み込みと保存", () => {
     await reloadFile(success("外部の内容"));
     expect(activeDoc().externalReadError).toBeUndefined();
     expect(activeDoc()).toMatchObject({ content: "編集中", external: { text: "外部の内容" } });
+  });
+
+  it("複製したペインを別々に編集すると、最初の保存前に確認し、もう片方の上書きにも確認する", async () => {
+    const left = await editFile();
+    act(() => workspace.splitTab("p0", "right"));
+    const rightPane = workspace.activeIdx;
+    const right = activeDoc().id;
+    act(() => workspace.updateActiveTab(rightPane, (tab) => ({ ...tab, content: "右の変更" })));
+
+    vi.mocked(ask).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await act(async () => { expect(await workspace.saveTab(left)).toBe(false); });
+    expect(writeText).not.toHaveBeenCalled();
+    await act(async () => { expect(await workspace.saveTab(left)).toBe(true); });
+    expect(activeDoc()).toMatchObject({ content: "右の変更", saved: "保存済み", external: { text: "編集中", diskStamp: savedStamp } });
+
+    vi.mocked(ask).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await act(async () => { expect(await workspace.saveTab(right)).toBe(false); });
+    expect(ask).toHaveBeenLastCalledWith("外部で変更されたファイルを上書きしますか？", expect.any(Object));
+    expect(writeText).toHaveBeenCalledOnce();
+    await act(async () => { expect(await workspace.saveTab(right)).toBe(true); });
+    expect(writeText).toHaveBeenLastCalledWith("/note.md", "右の変更", expect.any(Object), savedStamp);
+    expect(workspace.ws.panes.p0.tabs[0]).toMatchObject({ content: "右の変更", saved: "右の変更" });
+  });
+
+  it("元のファイルがなくても復元した下書きから元のパスに保存できる", async () => {
+    vi.mocked(readTextResult).mockResolvedValue({ error: { code: "not_found", message: "ファイルが見つかりません。" } });
+    const pane = await restorePane({ tabs: [{ path: "/note.md", mode: "edit", scroll: 0, draft: "編集中", draftBase: "保存済み" }], active: 0 }, new Map());
+    act(() => workspace.updatePane("p0", () => pane));
+    expect(activeDoc()).toMatchObject({ content: "編集中", deleted: true });
+
+    vi.mocked(writeText).mockRejectedValueOnce({ code: "changed_on_disk" });
+    vi.mocked(ask).mockResolvedValueOnce(false);
+    await act(async () => { expect(await workspace.saveTab(activeDoc().id)).toBe(false); });
+    expect(isDirty(activeDoc())).toBe(true);
+    expect(ask).toHaveBeenCalledWith("外部で変更されたファイルを上書きしますか？", expect.any(Object));
+    await act(async () => { expect(await workspace.saveTab(activeDoc().id)).toBe(true); });
+    expect(writeText).toHaveBeenLastCalledWith("/note.md", "編集中", expect.any(Object), "missing");
+    expect(activeDoc()).toMatchObject({ saved: "編集中", deleted: false, diskStamp: savedStamp });
+  });
+
+  it.each(["left", "right"] as const)("差分の %s 側が削除されたら記録し、作り直されたら新しい内容に戻す", async (side) => {
+    vi.mocked(readTextResult).mockImplementation(async (path) => success(path));
+    await act(() => workspace.openFile("/left.md", "p0"));
+    await act(() => workspace.openFile("/right.md", "p0", { split: "right" }));
+    act(() => workspace.compareWithOther("p0", 0));
+    const other = side === "left" ? "right" : "left";
+    const path = `/${side}.md`;
+    const currentDiff = () => activeTab(workspace.ws.panes.p0);
+    const error = { code: "not_found", message: "ファイルが見つかりません。" } as const;
+    await reloadFile({ error }, path);
+    expect(currentDiff()).toMatchObject({ kind: "diff", reads: { [side]: { error } }, [`${other}Text`]: `/${other}.md` });
+    await reloadFile(success("新しい内容"), path);
+    expect(currentDiff()).toMatchObject({ reads: { [side]: { error: undefined } }, [`${side}Text`]: "新しい内容" });
   });
 
   it("読めなかったバイトがあるときは同意を得てから保存し、警告を消す", async () => {

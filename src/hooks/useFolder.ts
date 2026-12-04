@@ -31,7 +31,7 @@ export function useFolder(
     try {
       const entries = await readTree(dir, 2);
       if (request !== openRequest.current) return;
-      if (replaceTabs && !(await confirmDirty(allTabs(wsRef.current)))) return;
+      if (replaceTabs && await confirmDirty(allTabs(wsRef.current)) === "cancel") return;
       if (request !== openRequest.current) return;
       if (replaceTabs) clearTabs();
 

@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type Entry = {
   name: string;
@@ -41,7 +41,7 @@ export function parseFileError(error: unknown): FileError {
 export const readTree = (root: string, maxDepth?: number) => invoke<Entry[]>("read_tree", { root, maxDepth });
 export const readTextInfo = (path: string, force = false) => invoke<TextInfo>("read_text", { path, force });
 export const readText = async (path: string) => (await readTextInfo(path)).text;
-export const writeText = (path: string, content: string, format: TextFormat = {}, expected?: DiskStamp) =>
+export const writeText = (path: string, content: string, format: TextFormat = {}, expected?: DiskStamp | "missing") =>
   invoke<DiskStamp>("write_text", { path, content, ...format, expected });
 
 export type TextReadResult = { info: TextInfo; error?: undefined } | { info?: undefined; error: FileError };
@@ -103,7 +103,11 @@ export const trashEntry = (path: string) => invoke<void>("trash_entry", { path }
 
 // ---- ウィンドウ・印刷・Finder から開かれたファイル ----
 export const openNewWindow = () => invoke<void>("open_new_window");
-export const cancelQuit = () => invoke<void>("cancel_quit");
+export const registerExitListener = (onMessage: (message: "prepare" | "resume") => void) =>
+  invoke<void>("register_exit_listener", { handler: new Channel(onMessage) });
+export const exitWindowReady = (approved: boolean) => invoke<void>("exit_window_ready", { approved });
+export const prepareAppExit = (restart: boolean) => invoke<boolean>("prepare_app_exit", { restart });
+export const cancelAppExit = () => invoke<void>("cancel_app_exit");
 export const printWindow = () => invoke<void>("print_window");
 export const takePendingOpens = () => invoke<string[]>("take_pending_opens");
 
