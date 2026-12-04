@@ -61,7 +61,8 @@ async function restoreTab(t: SavedTab, scrolls: Map<string, number>): Promise<Ta
   const saved = draftBase ?? info?.text ?? "";
   const tab: DocTab = {
     id, kind: "doc", path: t.path, content: draft ?? saved, saved, mode: t.mode ?? "view",
-    encoding: t.encoding, bom, savedBom, force, readError: error,
+    encoding: t.encoding, bom, savedBom, force,
+    ...(error?.code === "not_found" && draft !== undefined ? { deleted: true } : { readError: error }),
     ...(t.preview === true ? { preview: true } : {}),
   };
   return info ? receiveDocText(tab, info) : tab;

@@ -264,10 +264,11 @@ const formatMegabytes = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 
 function ReadFailure({ error, path, onRetry }: { error: FileError; path?: string; onRetry: (force: boolean) => void }) {
   const size = error.size === undefined ? undefined : formatMegabytes.format(error.size / (1024 * 1024));
   const force = error.code === "large_file";
+  const message = path && error.code === "not_found" ? "このファイルは削除されました。" : error.message;
   return (
     <>
       {path && <small><bdi>{path}</bdi></small>}
-      <small role="status">{size !== undefined && `このファイルは ${size} MB あります。`}{(!force || size === undefined) && error.message}</small>
+      <small role="status">{size !== undefined && `このファイルは ${size} MB あります。`}{(!force || size === undefined) && message}</small>
       <button type="button" className="btn" onClick={() => onRetry(force)}>{force ? "それでも開く" : "再読み込み"}</button>
     </>
   );

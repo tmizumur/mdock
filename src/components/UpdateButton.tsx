@@ -3,17 +3,13 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpCircle } from "lucide-react";
+import { cancelAppExit, prepareAppExit } from "../lib/api";
 import { renderMarkdown } from "../lib/markdown";
 import { useSettings } from "../lib/settings";
 
 /** 設定画面の「今すぐ確認」から呼ぶ。新しい版があればその番号、なければ null */
 let manualCheck: (() => Promise<string | null>) | null = null;
 export const checkForUpdateNow = () => (manualCheck ? manualCheck() : Promise.resolve(null));
-
-type Props = {
-  /** 再起動の前に、開いているフォルダや未保存の編集を確実に書き出す */
-  beforeRestart: () => Promise<unknown>;
-};
 
 const CHECK_INTERVAL = 60 * 60 * 1000; // 1時間ごとに確認
 
@@ -34,7 +30,7 @@ function parseDate(s?: string): Date | null {
  * 新しい版があるときだけツールバーに出る「更新」ボタン。
  * 押すと新しい版の番号と変更内容を小さなポップオーバーで表示し、そこから「更新して再起動」できる。
  */
-export default function UpdateButton({ beforeRestart }: Props) {
+export default function UpdateButton() {
   const [update, setUpdate] = useState<Update | null>(null);
   const [open, setOpen] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
@@ -87,7 +83,13 @@ export default function UpdateButton({ beforeRestart }: Props) {
   const install = async () => {
     setError(null);
     setProgress(0);
+    let prepared = false;
     try {
+      prepared = await prepareAppExit(true);
+      if (!prepared) {
+        setProgress(null);
+        return;
+      }
       let total = 0;
       let done = 0;
       await update.downloadAndInstall((ev) => {
@@ -97,11 +99,11 @@ export default function UpdateButton({ beforeRestart }: Props) {
           if (total) setProgress(Math.round((done / total) * 100));
         }
       });
-      await beforeRestart();
       await relaunch();
     } catch (e) {
       setProgress(null);
       setError(String(e));
+      if (prepared) await cancelAppExit().catch((err) => setError(String(err)));
     }
   };
 

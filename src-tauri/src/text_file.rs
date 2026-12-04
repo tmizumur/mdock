@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
+#[cfg(unix)]
+use std::io::Seek;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +86,14 @@ impl From<io::Error> for FileError {
 pub(crate) struct DiskStamp {
     mtime: i64,
     size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExpectedFile {
+    Missing,
+    #[serde(untagged)]
+    Stamp(DiskStamp),
 }
 
 impl DiskStamp {
@@ -249,7 +259,7 @@ pub(crate) fn write(
     text: &str,
     encoding: Option<&str>,
     bom: bool,
-    expected: Option<DiskStamp>,
+    expected: Option<ExpectedFile>,
 ) -> Result<DiskStamp, FileError> {
     let encoding = match encoding {
         Some(name) => Encoding::for_label_no_replacement(name.as_bytes()).ok_or_else(|| {
@@ -333,12 +343,12 @@ fn resolve_save_target(path: &Path) -> Result<PathBuf, FileError> {
 
 struct SaveTemp {
     path: PathBuf,
-    renamed: bool,
+    keep: bool,
 }
 
 impl Drop for SaveTemp {
     fn drop(&mut self) {
-        if !self.renamed {
+        if !self.keep {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -376,13 +386,7 @@ fn create_save_temp(target: &Path, options: &OpenOptions) -> io::Result<(SaveTem
         let path = target.with_file_name(name);
         match options.open(&path) {
             Ok(file) => {
-                return Ok((
-                    SaveTemp {
-                        path,
-                        renamed: false,
-                    },
-                    file,
-                ));
+                return Ok((SaveTemp { path, keep: false }, file));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -393,16 +397,17 @@ fn create_save_temp(target: &Path, options: &OpenOptions) -> io::Result<(SaveTem
 fn replace_with(
     target: &Path,
     bytes: &[u8],
-    expected: Option<DiskStamp>,
+    expected: Option<ExpectedFile>,
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<DiskStamp, FileError> {
     let original = match save_metadata(target)? {
+        Some(_) if expected == Some(ExpectedFile::Missing) => return Err(changed_on_disk()),
         Some(metadata) => {
             check_file(&metadata)?;
-            let file = open_for_overwrite(target)?;
+            let file = open_for_overwrite(target, &metadata)?;
             let metadata = file.metadata()?;
             check_file(&metadata)?;
-            if let Some(expected) = expected
+            if let Some(ExpectedFile::Stamp(expected)) = expected
                 && DiskStamp::from_metadata(&metadata)? != expected
             {
                 return Err(changed_on_disk());
@@ -411,7 +416,7 @@ fn replace_with(
             {
                 use std::os::unix::fs::MetadataExt;
                 if metadata.nlink() > 1 {
-                    return overwrite(file, bytes, write);
+                    return overwrite_hard_link(target, file, bytes, expected, write);
                 }
             }
             Some((metadata, file))
@@ -449,30 +454,31 @@ fn replace_with(
     let stamp = DiskStamp::from_metadata(&file.metadata()?)?;
     drop(file);
 
-    let mut linked = false;
+    let mut installed = false;
     if let Some(expected) = expected {
         if let Some((metadata, _)) = &original {
             let current = save_metadata(target)?.ok_or_else(changed_on_disk)?;
             if !current.is_file()
-                || DiskStamp::from_metadata(&current)? != expected
+                || ExpectedFile::Stamp(DiskStamp::from_metadata(&current)?) != expected
                 || !same_file(&current, metadata)
             {
                 return Err(changed_on_disk());
             }
         } else {
-            match fs::hard_link(&temp.path, target) {
-                Ok(()) => linked = true,
+            match install_new_file(&mut temp, target) {
+                Ok(()) => installed = true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(changed_on_disk());
                 }
                 Err(_) if save_metadata(target)?.is_some() => return Err(changed_on_disk()),
+                Err(error) if expected == ExpectedFile::Missing => return Err(error.into()),
                 Err(_) => {}
             }
         }
     }
-    if !linked {
+    if !installed {
         fs::rename(&temp.path, target)?;
-        temp.renamed = true;
+        temp.keep = true;
     }
     drop(temp);
     let parent = target
@@ -483,8 +489,22 @@ fn replace_with(
     Ok(stamp)
 }
 
+/// 書き込み中に同名のファイルが現れても上書きしない。
+fn install_new_file(temp: &mut SaveTemp, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    match crate::rename_exclusive(&temp.path, target) {
+        Ok(()) => {
+            temp.keep = true;
+            return Ok(());
+        }
+        Err(error) if error.kind() != io::ErrorKind::Unsupported => return Err(error),
+        Err(_) => {}
+    }
+    fs::hard_link(&temp.path, target)
+}
+
 /// 確認したときと同じファイル（inode）か
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
+pub(super) fn same_file(a: &Metadata, b: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -524,15 +544,77 @@ fn copy_extra_metadata(original: &File, temp: &File) {
     let _ = (original, temp);
 }
 
-fn open_for_overwrite(path: &Path) -> io::Result<File> {
+fn open_for_overwrite(path: &Path, metadata: &Metadata) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        options.read(metadata.nlink() > 1);
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
+    #[cfg(not(unix))]
+    let _ = metadata;
     options.open(path)
+}
+
+#[cfg(unix)]
+fn overwrite_hard_link(
+    target: &Path,
+    mut file: File,
+    bytes: &[u8],
+    expected: Option<ExpectedFile>,
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<DiskStamp, FileError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // 別名を通じた同時保存で、失敗時の復元が他の保存を巻き戻すのを防ぐ。
+    file.try_lock().map_err(io::Error::from)?;
+    let original = file.metadata()?;
+    let stamp = DiskStamp::from_metadata(&original)?;
+    if expected.is_some_and(|expected| expected != ExpectedFile::Stamp(stamp)) {
+        return Err(changed_on_disk());
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600);
+    let backup_target = std::env::temp_dir().join(target.file_name().unwrap_or_default());
+    let (mut temp, mut backup) = create_save_temp(&backup_target, &options)?;
+    io::copy(&mut file, &mut backup)?;
+    backup.sync_all()?;
+    backup.rewind()?;
+    file.rewind()?;
+    let current = save_metadata(target)?.ok_or_else(changed_on_disk)?;
+    if !same_file(&original, &current) || DiskStamp::from_metadata(&current)? != stamp {
+        return Err(changed_on_disk());
+    }
+
+    // 元の領域を残したまま書き込み、短くする必要があれば最後に切り詰める。
+    let save = write(&mut file, bytes)
+        .and_then(|()| file.set_len(bytes.len() as u64))
+        .and_then(|()| file.sync_all());
+    if let Err(save_error) = save {
+        let restore = file
+            .rewind()
+            .and_then(|()| io::copy(&mut backup, &mut file))
+            .and_then(|len| file.set_len(len))
+            .and_then(|()| file.sync_all());
+        if let Err(restore_error) = restore {
+            temp.keep = true;
+            return Err(FileError::new(
+                "other",
+                format!(
+                    "保存に失敗しました（{save_error}）。元の内容を復元できませんでした（{restore_error}）。次の場所にコピーを残しました。\n{}",
+                    temp.path.display()
+                ),
+            ));
+        }
+        if let Ok(modified) = original.modified() {
+            let _ = file.set_modified(modified);
+        }
+        return Err(save_error.into());
+    }
+    Ok(DiskStamp::from_metadata(&file.metadata()?)?)
 }
 
 fn overwrite(
@@ -626,7 +708,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("note.md");
         fs::write(&path, "original").unwrap();
-        let expected = read(&path, false).unwrap().disk_stamp;
+        let expected = ExpectedFile::Stamp(read(&path, false).unwrap().disk_stamp);
 
         let error = replace_with(&path, b"saved", Some(expected), |file, bytes| {
             file.write_all(bytes)?;
@@ -644,7 +726,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("note.md");
         fs::write(&path, "original").unwrap();
-        let expected = read(&path, false).unwrap().disk_stamp;
+        let expected = ExpectedFile::Stamp(read(&path, false).unwrap().disk_stamp);
         fs::remove_file(&path).unwrap();
 
         let error = replace_with(&path, b"saved", Some(expected), |file, bytes| {
@@ -655,6 +737,29 @@ pub(crate) mod tests {
 
         assert_eq!(error.code, "changed_on_disk");
         assert_eq!(fs::read(&path).unwrap(), b"created externally");
+        assert_no_save_temps(&dir.0);
+    }
+
+    #[test]
+    fn recreating_a_draft_only_creates_a_missing_file() {
+        let dir = TempDir::new();
+        let path = dir.0.join("restored.md");
+        let missing = Some(ExpectedFile::Missing);
+
+        let error = replace_with(&path, b"draft", missing, |file, bytes| {
+            file.write_all(bytes)?;
+            fs::write(&path, "created during save")
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "changed_on_disk");
+        assert_eq!(fs::read(&path).unwrap(), b"created during save");
+        let error = write(&path, "draft", None, false, missing).unwrap_err();
+        assert_eq!(error.code, "changed_on_disk");
+        assert_eq!(fs::read(&path).unwrap(), b"created during save");
+
+        fs::remove_file(&path).unwrap();
+        write(&path, "draft", None, false, missing).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"draft");
         assert_no_save_temps(&dir.0);
     }
 
@@ -693,7 +798,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"saved through absolute");
         write(&relative, "saved through relative", None, false, None).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"saved through relative");
-        let expected = read(&relative, false).unwrap().disk_stamp;
+        let expected = ExpectedFile::Stamp(read(&relative, false).unwrap().disk_stamp);
         fs::remove_file(&target).unwrap();
         write(&relative, "recreated", None, false, Some(expected)).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"recreated");
@@ -808,12 +913,79 @@ pub(crate) mod tests {
         let link = dir.0.join("hard-link.md");
         fs::write(&path, "original").unwrap();
         fs::hard_link(&path, &link).unwrap();
-        let expected = read(&path, false).unwrap().disk_stamp;
+        let expected = ExpectedFile::Stamp(read(&path, false).unwrap().disk_stamp);
 
         write(&path, "saved", None, false, Some(expected)).unwrap();
 
         assert_eq!(fs::read(&link).unwrap(), b"saved");
         assert_no_save_temps(&dir.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restores_both_hard_links_after_a_partial_overwrite() {
+        let dir = TempDir::new();
+        let path = dir.0.join("note.md");
+        let link = dir.0.join("hard-link.md");
+        fs::write(&path, b"original").unwrap();
+        fs::hard_link(&path, &link).unwrap();
+        let expected = ExpectedFile::Stamp(read(&path, false).unwrap().disk_stamp);
+
+        let error = replace_with(
+            &link,
+            b"longer than the original",
+            Some(expected),
+            |file, bytes| {
+                file.write_all(&bytes[..12])?;
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, "other");
+        for alias in [&path, &link] {
+            assert_eq!(fs::read(alias).unwrap(), b"original");
+        }
+        write(&path, "retry", None, false, Some(expected)).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"retry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_save_through_a_hard_link_keeps_the_first_write() {
+        let dir = TempDir::new();
+        let path = dir.0.join("note.md");
+        let link = dir.0.join("hard-link.md");
+        fs::write(&path, b"original").unwrap();
+        fs::hard_link(&path, &link).unwrap();
+
+        replace_with(&path, b"saved", None, |file, bytes| {
+            assert!(write(&link, "concurrent", None, false, None).is_err());
+            file.write_all(bytes)
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&link).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_the_backup_path_if_hard_link_restoration_fails() {
+        let dir = TempDir::new();
+        let path = dir.0.join("note.md");
+        fs::write(&path, b"original").unwrap();
+        fs::hard_link(&path, dir.0.join("hard-link.md")).unwrap();
+
+        let error = replace_with(&path, b"partial", None, |file, bytes| {
+            file.write_all(bytes)?;
+            *file = File::open(&path)?;
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .unwrap_err();
+
+        let (_, backup_path) = error.message.split_once('\n').unwrap();
+        assert_eq!(fs::read(backup_path).unwrap(), b"original");
+        fs::remove_file(backup_path).unwrap();
     }
 
     #[test]
@@ -938,17 +1110,17 @@ pub(crate) mod tests {
             },
         ] {
             assert_eq!(
-                write(&path, "edited", None, false, Some(expected))
+                write(&path, "edited", None, false, Some(ExpectedFile::Stamp(expected)))
                     .unwrap_err()
                     .code,
                 "changed_on_disk"
             );
             assert_eq!(fs::read(&path).unwrap(), b"original");
         }
-        let saved = write(&path, "edited", None, false, Some(stamp)).unwrap();
+        let saved = write(&path, "edited", None, false, Some(ExpectedFile::Stamp(stamp))).unwrap();
         assert_eq!(read(&path, false).unwrap().disk_stamp, saved);
         fs::remove_file(&path).unwrap();
-        write(&path, "restored", None, false, Some(saved)).unwrap();
+        write(&path, "restored", None, false, Some(ExpectedFile::Stamp(saved))).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"restored");
     }
 
