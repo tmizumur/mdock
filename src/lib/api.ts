@@ -82,7 +82,7 @@ export function resolvePath(baseFile: string, rel: string): string {
 }
 
 export const loadSession = () => invoke<string | null>("load_session");
-export const saveSession = (json: string) => invoke<void>("save_session", { json });
+export const saveSession = (json: string, requestId?: number) => invoke<void>("save_session", { json, requestId });
 export const loadSettings = () => invoke<string | null>("load_settings");
 export const saveSettings = (json: string) => invoke<void>("save_settings", { json });
 
@@ -103,11 +103,13 @@ export const trashEntry = (path: string) => invoke<void>("trash_entry", { path }
 
 // ---- ウィンドウ・印刷・Finder から開かれたファイル ----
 export const openNewWindow = () => invoke<void>("open_new_window");
-export const registerExitListener = (onMessage: (message: "prepare" | "resume") => void) =>
+export type ExitRequest = { type: "prepare"; id: number; kind: "window" | "quit" | "restart" };
+type ExitEvent = ExitRequest | { type: "resume"; id: number } | { type: "error"; message: string };
+export const registerExitListener = (onMessage: (message: ExitEvent) => void) =>
   invoke<void>("register_exit_listener", { handler: new Channel(onMessage) });
-export const exitWindowReady = (approved: boolean) => invoke<void>("exit_window_ready", { approved });
+export const exitWindowReady = (id: number, approved: boolean) => invoke<void>("exit_window_ready", { id, approved });
 export const prepareAppExit = (restart: boolean) => invoke<boolean>("prepare_app_exit", { restart });
-export const cancelAppExit = () => invoke<void>("cancel_app_exit");
+export const cancelAppExit = (id?: number) => invoke<void>("cancel_app_exit", { id });
 export const printWindow = () => invoke<void>("print_window");
 export const takePendingOpens = () => invoke<string[]>("take_pending_opens");
 

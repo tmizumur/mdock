@@ -194,13 +194,13 @@ mod tests {
         if !to.exists() {
             // 大文字小文字を区別するボリュームでは、両方のファイルを同時に作れる。
             fs::write(&to, "destination").unwrap();
-            let error = super::rename_without_replacing(&from, &to).unwrap_err();
+            let error = super::rename_exclusive(&from, &to).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read_to_string(&from).unwrap(), "source");
             assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
             fs::remove_file(&to).unwrap();
         }
-        super::rename_without_replacing(&from, &to).unwrap();
+        super::rename_exclusive(&from, &to).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "source");
         let entry = fs::read_dir(&root.0).unwrap().next().unwrap().unwrap();
         assert_eq!(entry.file_name(), "A.md");
@@ -213,7 +213,7 @@ mod tests {
         let to = root.0.join("b.md");
         fs::write(&from, "source").unwrap();
         fs::write(&to, "destination").unwrap();
-        let error = super::rename_without_replacing(&from, &to).unwrap_err();
+        let error = super::rename_exclusive(&from, &to).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&from).unwrap(), "source");
         assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
@@ -628,56 +628,69 @@ fn rename_entry(
     if to == from {
         return Ok(to.to_string_lossy().to_string());
     }
-    rename_without_replacing(&from, &to).map_err(|error| match error.kind() {
+    rename_exclusive(&from, &to).map_err(|error| match error.kind() {
         std::io::ErrorKind::AlreadyExists => "同じ名前のファイルかフォルダがあります".to_owned(),
+        std::io::ErrorKind::Unsupported => "この場所では安全に名前を変更できません。".to_owned(),
         _ => error.to_string(),
     })?;
     Ok(to.to_string_lossy().to_string())
 }
 
 /// 同じ項目の表記変更は許し、別の項目があれば名前変更と一体で拒否する。
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
     let old = CString::new(from.as_os_str().as_bytes())?;
     let new = CString::new(to.as_os_str().as_bytes())?;
-    if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) } == 0 {
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
     }
 }
 
-fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::io::ErrorKind;
+#[cfg(windows)]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
 
-    #[cfg(target_os = "macos")]
-    match rename_exclusive(from, to) {
-        Err(error) if error.kind() == ErrorKind::Unsupported => {}
-        result => return result,
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
     }
-
-    // 排他的な名前変更に未対応のファイルシステムでも、リンクを含めて既存の項目を保護する。
-    match fs::symlink_metadata(to) {
-        Ok(dest) => {
-            if from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase()
-                || !text_file::same_file(&fs::symlink_metadata(from)?, &dest)
-            {
-                return Err(ErrorKind::AlreadyExists.into());
-            }
-            let parent = to.parent().ok_or(ErrorKind::InvalidInput)?;
-            for entry in fs::read_dir(parent)? {
-                if Some(entry?.file_name().as_os_str()) == to.file_name() {
-                    return Err(ErrorKind::AlreadyExists.into());
-                }
-            }
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        name.push(0);
+        Ok(name)
+    };
+    let old = wide(from)?;
+    let new = wide(to)?;
+    if unsafe { MoveFileW(old.as_ptr(), new.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    fs::rename(from, to)
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_exclusive(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// ゴミ箱へ移動する（完全には削除しない）

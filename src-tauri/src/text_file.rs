@@ -1110,17 +1110,37 @@ pub(crate) mod tests {
             },
         ] {
             assert_eq!(
-                write(&path, "edited", None, false, Some(ExpectedFile::Stamp(expected)))
-                    .unwrap_err()
-                    .code,
+                write(
+                    &path,
+                    "edited",
+                    None,
+                    false,
+                    Some(ExpectedFile::Stamp(expected))
+                )
+                .unwrap_err()
+                .code,
                 "changed_on_disk"
             );
             assert_eq!(fs::read(&path).unwrap(), b"original");
         }
-        let saved = write(&path, "edited", None, false, Some(ExpectedFile::Stamp(stamp))).unwrap();
+        let saved = write(
+            &path,
+            "edited",
+            None,
+            false,
+            Some(ExpectedFile::Stamp(stamp)),
+        )
+        .unwrap();
         assert_eq!(read(&path, false).unwrap().disk_stamp, saved);
         fs::remove_file(&path).unwrap();
-        write(&path, "restored", None, false, Some(ExpectedFile::Stamp(saved))).unwrap();
+        write(
+            &path,
+            "restored",
+            None,
+            false,
+            Some(ExpectedFile::Stamp(saved)),
+        )
+        .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"restored");
     }
 

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { saveWindowState, StateFlags } from "@tauri-apps/plugin-window-state";
-import { exitWindowReady, registerExitListener, saveSession } from "../lib/api";
+import { cancelAppExit, exitWindowReady, registerExitListener, saveSession, type ExitRequest } from "../lib/api";
 import { leaves } from "../lib/layout";
 import { restorePane, restoreSession, saveTabState } from "../lib/session";
 import { type PaneState, type Session, emptyPane, isDirty } from "../lib/tabs";
@@ -50,10 +51,10 @@ export function usePersist(
   setError: (error: string) => void,
 ) {
   const [exiting, setExiting] = useState(false);
-  const exitRequest = useRef<"window" | "app" | null>(null);
+  const exitRequest = useRef<number | null>(null);
   const saveTimer = useRef<number | undefined>(undefined);
   const lastWrite = useRef(Promise.resolve());
-  const persist = useCallback((discardDrafts = false) => {
+  const persist = useCallback((discardDrafts = false, requestId?: number) => {
     const w = wsRef.current;
     const panes: Session["panes"] = {};
     for (const id of leaves(w.layout)) {
@@ -73,14 +74,14 @@ export function usePersist(
       ...(sidebarLayout.current ? { sidebar: sidebarLayout.current } : {}),
     };
     // 先に始まった自動保存が、終了直前の書き出しを上書きしないようにする。
-    const write = lastWrite.current.then(() => saveSession(JSON.stringify(s)));
+    const write = lastWrite.current.then(() => saveSession(JSON.stringify(s), requestId));
     lastWrite.current = write.catch(() => {});
     return write;
   }, [activeRef, rootRef, scrolls, sidebarLayout, wsRef]);
 
   const schedulePersist = useCallback(() => {
     window.clearTimeout(saveTimer.current);
-    if (!exitRequest.current) {
+    if (exitRequest.current === null) {
       saveTimer.current = window.setTimeout(() => persist().catch((e) => console.warn("save session", e)), 400);
     }
   }, [persist]);
@@ -90,36 +91,47 @@ export function usePersist(
     return () => window.clearTimeout(saveTimer.current);
   }, [ready, root, ws, activeIdx, schedulePersist]);
 
-  const resume = () => {
+  const resume = (id: number) => {
+    if (exitRequest.current !== id) return;
     exitRequest.current = null;
     setExiting(false);
-    // 「保存しない」で書き出した場合も、終了を取り消したら下書きを再び復元対象にする。
-    persist().catch((e) => setError(`作業状態を保存できませんでした。 ${e}`));
+    schedulePersist();
   };
 
-  const prepare = async (request: "app" | "window") => {
-    if (!ready || exitRequest.current) return false;
-    exitRequest.current = request;
+  const prepare = async ({ id, kind }: ExitRequest) => {
+    if (!ready || exitRequest.current !== null) return false;
+    exitRequest.current = id;
     setExiting(true);
     window.clearTimeout(saveTimer.current);
-    try {
-      const dirty = allTabs(wsRef.current).filter(isDirty);
-      const choice = await confirmDirty(dirty);
-      if (choice !== "cancel") {
-        // 確認中に別の下書きができていたら、その編集を捨てずに戻る。
-        const remaining = allTabs(wsRef.current).filter(isDirty);
-        if (remaining.every((t) => choice === "discard" && dirty.includes(t))) {
-          await persist(choice === "discard");
-          await saveWindowState(StateFlags.ALL).catch(() => {});
-          return true;
-        }
-        setError("確認中に未保存の変更がありました。もう一度お試しください。");
-      }
-    } catch (e) {
-      setError(`作業状態を保存できませんでした。 ${e}`);
+    const dirty = allTabs(wsRef.current).filter(isDirty);
+    const choice = await confirmDirty(dirty);
+    if (choice === "cancel" || exitRequest.current !== id) return false;
+    // 確認中に別の下書きができていたら、その編集を捨てずに戻る。
+    const remaining = allTabs(wsRef.current).filter(isDirty);
+    if (!remaining.every((t) => choice === "discard" && dirty.includes(t))) {
+      setError("確認中に未保存の変更がありました。もう一度お試しください。");
+      return false;
     }
-    resume();
-    return false;
+    try {
+      // 自動保存前の下書きも、ほかのウインドウの返答を待つ間は復元できるようにする。
+      if (choice === "discard") await persist();
+      if (exitRequest.current !== id) return false;
+      await persist(choice === "discard", id);
+    } catch (e) {
+      if (exitRequest.current !== id) return false;
+      const message = `作業状態を保存できませんでした。 ${e}`;
+      if (kind === "restart") {
+        setError(message);
+        return false;
+      }
+      const action = kind === "window" ? "閉じる" : "終了";
+      const question = kind === "window" ? "ウインドウを閉じますか？" : "終了しますか？";
+      if (!await ask(`${message}\n次回は以前の作業状態が復元される場合があります。このまま${question}`, {
+        title: "作業状態を保存できませんでした", okLabel: action, cancelLabel: "キャンセル",
+      })) return false;
+    }
+    await saveWindowState(StateFlags.ALL).catch(() => {});
+    return exitRequest.current === id;
   };
 
   const handlers = useRef({ prepare, resume, setError });
@@ -129,17 +141,32 @@ export function usePersist(
     let active = true;
     registerExitListener(async (event) => {
       if (!active) return;
-      if (event === "resume") {
-        if (exitRequest.current === "app") handlers.current.resume();
+      if (event.type === "resume") {
+        handlers.current.resume(event.id);
         return;
       }
-      const approved = await handlers.current.prepare("app");
+      if (event.type === "error") {
+        handlers.current.setError(event.message);
+        return;
+      }
+      let approved = false;
       try {
-        await exitWindowReady(approved);
+        approved = await handlers.current.prepare(event);
       } catch (e) {
-        if (exitRequest.current === "app") handlers.current.resume();
         handlers.current.setError(`終了の確認に失敗しました。 ${e}`);
       }
+      try {
+        await exitWindowReady(event.id, approved);
+      } catch (e) {
+        approved = false;
+        try {
+          await cancelAppExit(event.id);
+          handlers.current.setError(`終了の確認に失敗しました。 ${e}`);
+        } catch (cancelError) {
+          handlers.current.setError(`終了の確認を取り消せませんでした。 ${cancelError}`);
+        }
+      }
+      if (!approved) handlers.current.resume(event.id);
     }).catch((e) => handlers.current.setError(`終了の確認を準備できませんでした。 ${e}`));
     return () => { active = false; };
   }, [ready]);
@@ -151,17 +178,7 @@ export function usePersist(
       window.clearTimeout(t);
       t = window.setTimeout(() => saveWindowState(StateFlags.ALL).catch(() => {}), 500);
     };
-    const uns = [win.onMoved(saveWin), win.onResized(saveWin), win.onCloseRequested(async (ev) => {
-      ev.preventDefault();
-      if (await handlers.current.prepare("window")) {
-        try {
-          await win.destroy();
-        } catch (e) {
-          handlers.current.resume();
-          handlers.current.setError(`ウインドウを閉じられませんでした。 ${e}`);
-        }
-      }
-    })];
+    const uns = [win.onMoved(saveWin), win.onResized(saveWin)];
     return () => {
       window.clearTimeout(t);
       uns.forEach((u) => u.then((f) => f()));

@@ -85,20 +85,21 @@ export default function UpdateButton() {
     setProgress(0);
     let prepared = false;
     try {
-      prepared = await prepareAppExit(true);
-      if (!prepared) {
-        setProgress(null);
-        return;
-      }
       let total = 0;
       let done = 0;
-      await update.downloadAndInstall((ev) => {
+      await update.download((ev) => {
         if (ev.event === "Started") total = ev.data.contentLength ?? 0;
         if (ev.event === "Progress") {
           done += ev.data.chunkLength;
           if (total) setProgress(Math.round((done / total) * 100));
         }
       });
+      prepared = await prepareAppExit(true);
+      if (!prepared) {
+        setProgress(null);
+        return;
+      }
+      await update.install();
       await relaunch();
     } catch (e) {
       setProgress(null);

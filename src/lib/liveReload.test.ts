@@ -38,7 +38,7 @@ describe("変更後に読み直すフォルダ", () => {
 describe("ツリーの部分更新", () => {
   it("入れ子のフォルダだけを差し替え、他の項目は同じ参照を使う", () => {
     const added: Entry = { path: `${archive}/notes.md`, name: "notes.md", is_dir: false, children: [] };
-    const next = spliceTree(tree, archive.toLowerCase(), [added]);
+    const next = spliceTree(tree, archive, [added]);
 
     expect(next?.[0].children[0].children).toEqual([added]);
     expect(next?.[0].children[1]).toBe(guide);
@@ -48,6 +48,7 @@ describe("ツリーの部分更新", () => {
 
   it("同じ内容なら元のツリーを返し、フォルダが見つからなければ null を返す", () => {
     expect(spliceTree(tree, docs, structuredClone(tree[0].children))).toBe(tree);
+    expect(spliceTree(tree, archive.toLowerCase(), [])).toBeNull();
     expect(spliceTree(tree, `${root}/Missing`, [])).toBeNull();
   });
 

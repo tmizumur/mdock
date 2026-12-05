@@ -139,20 +139,18 @@ export function sameEntries(a: Entry[], b: Entry[]): boolean {
  * dir がツリーに見つからなければ null。
  */
 export function spliceTree(tree: Entry[], dir: string, children: Entry[], onlyUnloaded = false): Entry[] | null {
-  const target = pathKey(dir);
   let found = false;
   const visit = (es: Entry[]): Entry[] => {
     let changed = false;
     const out = es.map((e) => {
       if (!e.is_dir) return e;
-      const k = pathKey(e.path);
-      if (k === target) {
+      if (e.path === dir) {
         found = true;
         if (e.loaded !== false && (onlyUnloaded || sameEntries(e.children, children))) return e;
         changed = true;
         return { ...e, children, loaded: true };
       }
-      if (target.startsWith(k + "/")) {
+      if (dir.startsWith(e.path + "/") || dir.startsWith(e.path + "\\")) {
         const next = visit(e.children);
         if (next !== e.children) {
           changed = true;
