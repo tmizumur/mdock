@@ -73,6 +73,8 @@ export type DiffTab = {
 };
 
 export type Tab = DocTab | DiffTab;
+export type DiffScrollPosition = { top: number; rowKey: string; offset: number };
+export type TabScroll = number | DiffScrollPosition;
 
 /** 読み込みの途中で保存や別の再読み込みが反映されたかを判定する。 */
 export function sameDocDiskState(a: DocTab, b: DocTab): boolean {
@@ -214,7 +216,15 @@ export type SavedTab =
       /** BOM を編集したときのディスク上の BOM の有無 */
       savedBom?: boolean;
     }
-  | { kind: "diff"; left: string; right: string; scroll: number; expanded?: number[]; force?: Partial<Record<DiffSide, boolean>> };
+  | {
+      kind: "diff";
+      left: string;
+      right: string;
+      scroll: number;
+      scrollAnchor?: Omit<DiffScrollPosition, "top">;
+      expanded?: number[];
+      force?: Partial<Record<DiffSide, boolean>>;
+    };
 
 export type SavedPane = { tabs: SavedTab[]; active: number };
 

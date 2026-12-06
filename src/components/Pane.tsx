@@ -8,7 +8,7 @@ import type { EditorHandle } from "./Editor";
 import type { OutlineState } from "./Outline";
 import { type FileError, norm } from "../lib/api";
 import { markdownHeadings } from "../lib/markdown";
-import { type DiffSide, type DocTab, type PaneState, type ViewMode, activeTab, isDirty, tabTitle } from "../lib/tabs";
+import { type DiffSide, type DocTab, type PaneState, type TabScroll, type ViewMode, activeTab, isDirty, tabTitle } from "../lib/tabs";
 import { useDrag } from "../lib/dnd";
 import { editorTopLine, previewTopLine, scrollEditorToLine, scrollPreviewToLine } from "../lib/scrollSync";
 
@@ -30,8 +30,8 @@ type Props = {
   onOutline: (value: PaneOutline) => void;
   command?: PaneCommand;
   /** タブごとのスクロール位置 */
-  scrollOf: (tabId: string) => number;
-  onScroll: (tabId: string, top: number) => void;
+  scrollOf: (tabId: string) => TabScroll;
+  onScroll: (tabId: string, position: TabScroll) => void;
   onDiffExpand: (tabId: string, expanded: number[]) => void;
   onPreviewScroll: (tabId: string, top: number) => void;
   onFocus: () => void;
@@ -63,6 +63,8 @@ const MODES = [
 export default function Pane(props: Props) {
   const { idx, pane, active, rootDir, command, scrollOf, onScroll, onFocus, onChange, onMode, onSave, onOpenLink } = props;
   const tab = activeTab(pane);
+  const scroll = tab ? scrollOf(tab.id) : 0;
+  const scrollTop = typeof scroll === "number" ? scroll : scroll.top;
   const doc = tab?.kind === "doc" ? tab : undefined;
   const failedSides = tab?.kind === "diff"
     ? (["left", "right"] as const).flatMap((side) => {
@@ -208,7 +210,7 @@ export default function Pane(props: Props) {
       ) : tab.kind === "diff" ? (
         <div className="pane-main">
           <div className="pane-body" key={tab.id}>
-            <DiffView tab={tab} initialScroll={scrollOf(tab.id)} onScroll={(top) => onScroll(tab.id, top)}
+            <DiffView tab={tab} initialScroll={scroll} onScroll={(position) => onScroll(tab.id, position)}
               onExpand={(expanded) => props.onDiffExpand(tab.id, expanded)} />
           </div>
         </div>
@@ -217,7 +219,7 @@ export default function Pane(props: Props) {
           key={tab.id}
           id={`pane-${idx}`}
           tab={tab}
-          initialScroll={scrollOf(tab.id)}
+          initialScroll={scrollTop}
           onScroll={(top) => onScroll(tab.id, top)}
           find={find}
           setFind={setFind}
@@ -236,7 +238,7 @@ export default function Pane(props: Props) {
                 headings={editHeadings}
                 onOutline={onOutline}
                 onChange={onChange}
-                initialScroll={scrollOf(tab.id)}
+                initialScroll={scrollTop}
                 onScroll={(top) => onScroll(tab.id, top)}
               />
             </Suspense>
@@ -251,7 +253,7 @@ export default function Pane(props: Props) {
           onChange={onChange}
           onOpenLink={onOpenLink}
           onOutline={onOutline}
-          initialScroll={scrollOf(tab.id)}
+          initialScroll={scrollTop}
           onScroll={(top) => onScroll(tab.id, top)}
           onPreviewScroll={(top) => props.onPreviewScroll(tab.id, top)}
           find={find}
