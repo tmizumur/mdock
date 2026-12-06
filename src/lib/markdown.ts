@@ -3,6 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { resolvePath, safeDecode } from "./api";
 import { type MarkdownPart, loadParserMath, markdownParts, parseMarkdownChunks } from "./markdownParser";
 import { sanitizeHtmlBlock, sanitizeMarkdown } from "./markdownSanitizer";
+import { deferRemoteImages } from "./remoteImages";
 
 /** よく使う言語だけ先に読み込む。それ以外はプレーン表示。 */
 const LANGS = [
@@ -117,10 +118,13 @@ export function markdownHtml(parts: MarkdownPart[]) {
     }
     const clean = sanitizeHtmlBlock(part.html);
     // HTML が後ろのブロックまで続いているときは、残りをまとめて無害化する。
-    if (clean === null) return html + sanitizeMarkdown(parts.slice(i).map((part) => part.html).join(""));
+    if (clean === null) {
+      html += sanitizeMarkdown(parts.slice(i).map((part) => part.html).join(""));
+      break;
+    }
     html += clean;
   }
-  return html;
+  return deferRemoteImages(html);
 }
 
 export function renderMarkdown(src: string, base?: string) {

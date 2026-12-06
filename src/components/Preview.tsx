@@ -25,7 +25,8 @@ import { classifyLink, localLinkAction } from "../lib/links";
 import { BEFORE_JUMP } from "../lib/navHistory";
 import { FILES_CHANGED, pathKey } from "../lib/liveReload";
 import { capturePreviewAnchor, changedPreviewBlocks, lineAfterChanges, previewLineChanges, restorePreviewAnchor, type PreviewAnchor, type PreviewUpdate } from "../lib/previewChanges";
-import { useSettings } from "../lib/settings";
+import { loadRemoteImage, remoteImageButton } from "../lib/remoteImages";
+import { useSettings, type RemoteImages } from "../lib/settings";
 import Lightbox, { type LightboxMedia } from "./Lightbox";
 
 export type FindQuery = { query: string; index: number };
@@ -223,6 +224,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     finishAll: () => void;
     source?: string;
     path?: string;
+    remoteImages?: RemoteImages;
     position?: ReadingPosition;
   }>({
     els: [], keys: [], complete: true, finishAll: () => {},
@@ -312,13 +314,8 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     };
   }, [scroller, restoreReadingPosition]);
 
-  /** DOM に入れた塊の後始末（画像のパス、拡大表示、コード・図の遅延描画） */
-  const setupChunk = (el: HTMLElement) => {
-    el.querySelectorAll<HTMLElement>("pre[data-lang]:not([data-hl]), .mermaid-block:not([data-processed])").forEach((block) => {
-      if (!restoreRenderedBlock(block)) io.current?.observe(block);
-    });
-    prepareLightboxTriggers(el);
-    for (const img of el.querySelectorAll<HTMLImageElement>("img")) {
+  const prepareLocalImages = (root: ParentNode) => {
+    for (const img of root.querySelectorAll("img")) {
       const src = img.getAttribute("src") ?? "";
       if (!img.hasAttribute("data-local") && (isRelative(src) || /^\/(?!\/)/.test(src))) {
         img.src = localSrc(path, src);
@@ -329,6 +326,15 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       const version = versionForImage(pathKey(safeDecode(asset[1])));
       if (version) img.src = `${asset[0]}?v=${version}`;
     }
+  };
+
+  const activateImage = async (button: HTMLButtonElement, eager: boolean) => {
+    const img = await loadRemoteImage(button, eager, prepareLocalImages);
+    if (!img?.parentElement) return;
+    prepareLightboxTriggers(img.parentElement);
+    restoreReadingPosition();
+    setDomVersion((v) => v + 1);
+    onRenderedRef.current?.();
   };
 
   useLayoutEffect(() => {
@@ -359,7 +365,10 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     state.path = path;
     // 前と同じ塊はそのまま。最初に違う塊から後ろを入れ替える
     let from = 0;
-    while (from < state.keys.length && from < chunks.length && state.keys[from] === chunks[from].key) from++;
+    if (state.remoteImages === settings.remoteImages) {
+      while (from < state.keys.length && from < chunks.length && state.keys[from] === chunks[from].key) from++;
+    }
+    state.remoteImages = settings.remoteImages;
     for (const el of state.els.splice(from)) el.remove();
     state.keys.splice(from);
     let next = from;
@@ -367,8 +376,15 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       const el = document.createElement("div");
       el.className = "md-chunk";
       el.innerHTML = chunks[next].html();
-      setupChunk(el);
+      el.querySelectorAll<HTMLElement>("pre[data-lang]:not([data-hl]), .mermaid-block:not([data-processed])").forEach((block) => {
+        if (!restoreRenderedBlock(block)) io.current?.observe(block);
+      });
+      prepareLightboxTriggers(el);
+      prepareLocalImages(el);
       root.appendChild(el);
+      if (settings.remoteImages === "always") {
+        for (const button of el.querySelectorAll<HTMLButtonElement>(remoteImageButton)) void activateImage(button, false);
+      }
       state.els.push(el);
       state.keys.push(chunks[next].key);
       next++;
@@ -417,7 +433,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     if (!parsing) finishWhenParsed.current = false;
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chunks, eager]);
+  }, [chunks, eager, settings.remoteImages]);
 
   useLayoutEffect(() => {
     const root = ref.current;
@@ -579,6 +595,12 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
 
   const onClick = async (e: React.MouseEvent) => {
     const target = e.target as Element;
+    const loadImage = target.closest<HTMLButtonElement>(remoteImageButton);
+    if (loadImage) {
+      e.preventDefault();
+      await activateImage(loadImage, true);
+      return;
+    }
     const btn = target.closest<HTMLButtonElement>("button.copy-btn");
     if (btn) {
       e.preventDefault();

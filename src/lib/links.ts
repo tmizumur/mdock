@@ -5,7 +5,7 @@ const externalSchemes = new Set(["http:", "https:", "mailto:"]);
 const blockedSchemes = new Set(["javascript:", "vbscript:", "data:"]);
 const riskyExtensions = /\.(app|command|sh|tool|terminal|workflow|pkg|dmg|jar|scpt|applescript|action|exe|bat)$/i;
 
-const normalizeUrl = (url: string) =>
+export const normalizeUrl = (url: string) =>
   // URL パーサーが取り除く ASCII 制御文字を判定前に除く。
   // eslint-disable-next-line no-control-regex
   url.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "").replace(/[\t\r\n]/g, "");

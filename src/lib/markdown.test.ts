@@ -2,6 +2,7 @@
 
 import { clearMocks, mockConvertFileSrc } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it } from "vitest";
+import tauriConfig from "../../src-tauri/tauri.conf.json";
 import { previewSearchBlock } from "./folderSearch";
 import { isRelative, loadMath, localSrc, markdownHeadings, renderMarkdown } from "./markdown";
 
@@ -55,16 +56,38 @@ describe("Markdown の描画", () => {
 
   it("相対画像を Markdown ファイルの位置から解決する", () => {
     mockConvertFileSrc("macos");
-    const src = "![猫](../images/猫%20photo.png?size=2#preview)\n\n![外部](https://example.com/image.png)";
-    const [local, remote] = Array.from(render(src, base).querySelectorAll("img"));
+    const src = "![猫](../images/猫%20photo.png?size=2#preview)";
+    const local = render(src, base).querySelector("img")!;
 
     expect(local.getAttribute("src")).toBe(imageUrl);
     expect(local.getAttribute("data-local")).toBe("1");
-    expect(remote.getAttribute("src")).toBe("https://example.com/image.png");
-    expect(remote.hasAttribute("data-local")).toBe(false);
     expect(render(src).querySelector("img")?.getAttribute("src")).toBe(
       "../images/%E7%8C%AB%20photo.png?size=2#preview",
     );
+  });
+
+  it("Markdown と HTML の外部画像にボタンを出し、手元にある画像の候補は表示する", () => {
+    const html = render([
+      "![図](https://images.example/figure.png)",
+      "![](http://images.example/other.png)",
+      '<img src="&#x9;ht&#10;tps://inline.example/image.png" alt="&lt;図&gt;">',
+      '<picture><source srcset="data:image/png;base64,AA== 1x, //wide.example/banner.png 2x"><img src="./fallback.png" srcset="https://small.example/banner.png 1x" alt="バナー"></picture>',
+      '<img src="./local.png" alt="ローカル">',
+    ].join("\n\n"));
+
+    expect([...html.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      "画像を読み込む（図・images.example）", "画像を読み込む（images.example）",
+      "画像を読み込む（<図>・inline.example）", "画像を読み込む（バナー・wide.example・small.example）",
+    ]);
+    expect([...html.querySelectorAll("[srcset]")].map((el) => el.getAttribute("srcset"))).toEqual(["data:image/png;base64,AA== 1x"]);
+    expect([...html.querySelectorAll("[src]")].map((el) => el.getAttribute("src"))).toEqual(["./fallback.png", "./local.png"]);
+  });
+
+  it("WebView は外部の画像 URL に直接接続できない", () => {
+    const imgDirective = tauriConfig.app.security.csp.split("; ").find((directive) => directive.startsWith("img-src "))!;
+    expect(imgDirective.split(" ").slice(1)).toEqual([
+      "'self'", "asset:", "http://asset.localhost", "mdock-image:", "http://mdock-image.localhost", "data:",
+    ]);
   });
 
   it("GitHub 形式のアンカーを付け、重複を文書ごとに数える", () => {

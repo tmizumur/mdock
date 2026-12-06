@@ -17,7 +17,9 @@ purifier.setConfig({
 });
 
 export function sanitizeMarkdown(html: string) {
-  const body = purifier.sanitize(html, { RETURN_DOM: true });
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const body = purifier.sanitize(template.content, { RETURN_DOM: true });
   for (const input of body.querySelectorAll("input")) {
     if (input.type !== "checkbox" || !input.disabled) input.remove();
   }
