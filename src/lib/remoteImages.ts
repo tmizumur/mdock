@@ -9,45 +9,52 @@ function remoteImageUrl(src: string): URL | undefined {
   if (!networkPath && !/^https?:/i.test(value)) return;
   try {
     const url = new URL(networkPath ? `https:${value}` : value);
-    if (url.hostname !== "asset.localhost") return url;
+    if (url.origin !== "http://asset.localhost") return url;
   } catch {
     // URL として読めない値は取得先にしない。
   }
 }
 
-function mapSrcset(srcset: string, map: (url: string) => string) {
+function mapSrcset(srcset: string, map: (url: string) => string | null) {
   // URL の途中のカンマは区切りではない（data: やクエリ文字列に含まれる）。
   const nextUrl = /[^\t\n\f\r ,][^\t\n\f\r ]*/g;
   const descriptors = /(?:[^,(]|\([^)]*(?:\)|$))*/y;
   const parts: string[] = [];
-  let end = 0;
+  let changed = false;
   for (let match; (match = nextUrl.exec(srcset));) {
     const url = match[0].replace(/,+$/, "");
-    parts.push(srcset.slice(end, match.index), map(url));
-    end = match.index + url.length;
+    let suffix = "";
     if (url.length === match[0].length) {
       descriptors.lastIndex = nextUrl.lastIndex;
-      descriptors.exec(srcset);
+      suffix = descriptors.exec(srcset)?.[0].trimEnd() ?? "";
       nextUrl.lastIndex = descriptors.lastIndex;
     }
+    const next = map(url);
+    changed ||= next !== url;
+    if (next !== null) parts.push(next + suffix);
   }
-  return parts.join("") + srcset.slice(end);
+  return changed ? parts.join(", ") : srcset;
 }
 
-function mapRemoteSources(node: Element, map: (url: URL) => string | void) {
+function mapRemoteSources(node: Element, map: (url: URL) => string | null | void) {
   const rewrite = (src: string) => {
     const url = remoteImageUrl(src);
-    return (url && map(url)) ?? src;
+    const next = url && map(url);
+    return next === undefined ? src : next;
   };
   for (const attr of ["src", "srcset"]) {
     const value = node.getAttribute(attr);
     if (value === null) continue;
     const next = attr === "src" ? rewrite(value) : mapSrcset(value, rewrite);
-    if (next !== value) node.setAttribute(attr, next);
+    if (next === value) continue;
+    if (next) node.setAttribute(attr, next);
+    else node.removeAttribute(attr);
   }
 }
 
-/** 読み込みを許可するまで、画像と picture の候補は template の中に置く。 */
+const imageSources = (group: Element) => group.localName === "picture" ? [...group.querySelectorAll("img, source")] : [group];
+
+/** 読み込みを許可するまで、外部画像を含む候補は template の中に置く。 */
 export function deferRemoteImages(html: string): string {
   if (!/<img\b/i.test(html)) return html;
   const template = document.createElement("template");
@@ -57,7 +64,7 @@ export function deferRemoteImages(html: string): string {
     img.parentElement?.localName === "picture" ? img.parentElement : img));
   for (const group of groups) {
     const hosts = new Set<string>();
-    const sources = group.localName === "picture" ? Array.from(group.querySelectorAll("img, source")) : [group];
+    const sources = imageSources(group);
     for (const source of sources) mapRemoteSources(source, (url) => { hosts.add(url.hostname); });
     if (!hosts.size) continue;
 
@@ -69,6 +76,15 @@ export function deferRemoteImages(html: string): string {
     const saved = doc.createElement("template");
     group.before(button, saved);
     saved.content.append(group);
+
+    const fallback = group.cloneNode(true) as Element;
+    const localSources = imageSources(fallback);
+    for (const source of localSources) mapRemoteSources(source, () => null);
+    if (localSources.some((source) => source.getAttribute("srcset") ||
+      (source.localName === "img" && source.getAttribute("src")))) {
+      saved.dataset.localFallback = "1";
+      button.before(fallback);
+    }
   }
   return template.innerHTML;
 }
@@ -101,6 +117,7 @@ export async function loadRemoteImage(button: HTMLButtonElement, eager: boolean,
     const img = saved.content.querySelector("img");
     if (img && eager) img.loading = "eager";
     prepare?.(saved.content);
+    if (saved.dataset.localFallback === "1") button.previousElementSibling?.remove();
     saved.replaceWith(saved.content);
     button.remove();
     if (focused && img && document.activeElement === document.body) {

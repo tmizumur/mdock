@@ -25,7 +25,7 @@ async function withSettingsDialog(check: (container: HTMLDivElement) => void | P
     await act(() => root.render(initial ? <SettingsProvider initial={initial}>{view}</SettingsProvider> : view));
     await check(container);
   } finally {
-    act(() => root.unmount());
+    await act(() => root.unmount());
     for (const method of methods) {
       if (vi.isMockFunction(dialog[method])) Reflect.deleteProperty(dialog, method);
     }

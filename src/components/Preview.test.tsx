@@ -31,8 +31,8 @@ describe("Markdown プレビュー", () => {
     root = createRoot(host);
   });
 
-  afterEach(() => {
-    act(() => root.unmount());
+  afterEach(async () => {
+    await act(() => root.unmount());
     host.remove();
     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
     scrollIntoView.mockClear();
@@ -137,7 +137,7 @@ describe("Markdown プレビュー", () => {
     mockIPC(ipc, { shouldMockEvents: true });
     const text = [
       "[![猫](https://one.example/cat.png)](https://link.example)",
-      '<picture><source srcset="//two.example/large.png 2x"><img src="http://two.example/base.png" alt="写真"></picture>',
+      '<picture><source srcset="//two.example/large.png 2x"><img src="./fallback.png" srcset="http://two.example/base.png 1x" alt="写真"></picture>',
       "![手元の写真](./local.png)",
     ].join("\n\n");
     function WithSettings() {
@@ -150,6 +150,7 @@ describe("Markdown プレビュー", () => {
     }
     const buttons = () => [...host.querySelectorAll<HTMLButtonElement>(".markdown-body .remote-image-load")];
     const imageSrc = (alt: string) => host.querySelector(`img[alt="${alt}"]`)?.getAttribute("src");
+    const localFallback = "asset://localhost/%2Fworkspace%2Ffallback.png";
     const remoteUrl = (src: string) => {
       const proxy = new URL(src);
       expect(proxy.protocol).toBe("mdock-image:");
@@ -158,27 +159,34 @@ describe("Markdown プレビュー", () => {
 
     await act(() => root.render(<SettingsProvider initial={DEFAULT_SETTINGS}><WithSettings /></SettingsProvider>));
     expect(buttons()).toHaveLength(2);
-    expect(host.querySelectorAll(".markdown-body [src], .markdown-body [srcset]")).toHaveLength(1);
+    expect(host.querySelectorAll(".markdown-body [src]")).toHaveLength(2);
+    expect(host.querySelector(".markdown-body [srcset]")).toBeNull();
+    expect(imageSrc("写真")).toBe(localFallback);
     expect(imageSrc("手元の写真")).toBe("asset://localhost/%2Fworkspace%2Flocal.png");
     expect(ipc).not.toHaveBeenCalledWith("register_remote_image_key", expect.anything());
 
     await act(() => buttons()[0].click());
     expect(buttons()).toHaveLength(1);
     expect(remoteUrl(imageSrc("猫")!)).toBe("https://one.example/cat.png");
-    expect(imageSrc("写真")).toBeUndefined();
+    expect(imageSrc("写真")).toBe(localFallback);
+    expect(host.querySelector(".markdown-body [srcset]")).toBeNull();
     expect(ipc).toHaveBeenCalledWith("register_remote_image_key", { key: expect.stringMatching(/^[0-9a-f]{32}$/) });
     expect(ipc).not.toHaveBeenCalledWith("plugin:opener|open_url", expect.anything());
 
     await act(() => host.querySelector<HTMLButtonElement>("#always")!.click());
     expect(buttons()).toHaveLength(0);
-    expect(remoteUrl(imageSrc("写真")!)).toBe("http://two.example/base.png");
+    expect(host.querySelectorAll('img[alt="写真"]')).toHaveLength(1);
+    const [imageCandidate] = host.querySelector("picture img")!.getAttribute("srcset")!.split(" ");
+    expect(remoteUrl(imageCandidate)).toBe("http://two.example/base.png");
     const [source, descriptor] = host.querySelector("picture source")!.getAttribute("srcset")!.split(" ");
     expect(remoteUrl(source)).toBe("https://two.example/large.png");
     expect(descriptor).toBe("2x");
 
     await act(() => host.querySelector<HTMLButtonElement>("#on-click")!.click());
     expect(buttons()).toHaveLength(2);
-    expect(host.querySelectorAll(".markdown-body [src], .markdown-body [srcset]")).toHaveLength(1);
+    expect(host.querySelectorAll(".markdown-body [src]")).toHaveLength(2);
+    expect(host.querySelector(".markdown-body [srcset]")).toBeNull();
+    expect(imageSrc("写真")).toBe(localFallback);
   });
 
   it("別タブを表示している間の画像変更を、元のタブに戻ったときに反映する", () => {

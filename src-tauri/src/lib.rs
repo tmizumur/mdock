@@ -1292,7 +1292,8 @@ pub fn run() {
             } else if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
                 let label = window.label().to_string();
-                app.state::<remote_images::RemoteImages>().remove_key(&label);
+                app.state::<remote_images::RemoteImages>()
+                    .remove_key(&label);
                 app.state::<WatchState>().0.lock().unwrap().remove(&label);
                 app.state::<Roots>().0.lock().unwrap().remove(&label);
                 if let Some(generation) = app

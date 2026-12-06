@@ -27,7 +27,8 @@ notify = "8"
 tauri-plugin-window-state = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
-reqwest = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 trash = "5.4.0"
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"

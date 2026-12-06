@@ -66,12 +66,12 @@ describe("Markdown の描画", () => {
     );
   });
 
-  it("Markdown、HTML、picture の外部画像をボタンに置き換え、ローカル画像だけに src を付ける", () => {
+  it("Markdown と HTML の外部画像にボタンを出し、手元にある画像の候補は表示する", () => {
     const html = render([
       "![図](https://images.example/figure.png)",
       "![](http://images.example/other.png)",
       '<img src="&#x9;ht&#10;tps://inline.example/image.png" alt="&lt;図&gt;">',
-      '<picture><source srcset="data:image/png;base64,AA== 1x, //wide.example/banner.png 2x"><img srcset="https://small.example/banner.png 1x" alt="バナー"></picture>',
+      '<picture><source srcset="data:image/png;base64,AA== 1x, //wide.example/banner.png 2x"><img src="./fallback.png" srcset="https://small.example/banner.png 1x" alt="バナー"></picture>',
       '<img src="./local.png" alt="ローカル">',
     ].join("\n\n"));
 
@@ -79,7 +79,8 @@ describe("Markdown の描画", () => {
       "画像を読み込む（図・images.example）", "画像を読み込む（images.example）",
       "画像を読み込む（<図>・inline.example）", "画像を読み込む（バナー・wide.example・small.example）",
     ]);
-    expect([...html.querySelectorAll("[src], [srcset]")].map((el) => el.getAttribute("src"))).toEqual(["./local.png"]);
+    expect([...html.querySelectorAll("[srcset]")].map((el) => el.getAttribute("srcset"))).toEqual(["data:image/png;base64,AA== 1x"]);
+    expect([...html.querySelectorAll("[src]")].map((el) => el.getAttribute("src"))).toEqual(["./fallback.png", "./local.png"]);
   });
 
   it("WebView は外部の画像 URL に直接接続できない", () => {
