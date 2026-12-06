@@ -30,7 +30,7 @@ const archive: Entry = { path: dir, name: "archive", is_dir: true, children: [] 
 const shallow = [{ ...branch, children: [{ ...archive, loaded: false }] }];
 const full = [{ ...branch, children: [archive] }];
 const ws: Workspace = { layout: { type: "pane", id: "p0" }, panes: {} };
-const workspace = { ws, wsRef: { current: ws }, apply: vi.fn(), confirmDirty: vi.fn(async () => true), clearTabs: vi.fn() };
+const workspace = { ws, wsRef: { current: ws }, apply: vi.fn(), confirmDirty: vi.fn(async () => "save" as const), clearTabs: vi.fn() };
 const setError = vi.fn();
 
 function pendingTree() {
@@ -101,5 +101,29 @@ describe("フォルダツリーの読み込み", () => {
     await act(async () => scan.resolve(full));
     expect(folder.root).toBe(second);
     expect(folder.tree).toEqual(next);
+  });
+
+  it("13階層目の a と A を別々に展開する", async () => {
+    const ancestors = Array.from({ length: 12 }, (_, i) => `${first}/${Array(i + 1).fill("sub").join("/")}`);
+    const parent = ancestors[11];
+    const folders = ["a", "A"].map((name) => ({
+      path: `${parent}/${name}`, name, is_dir: true, children: [], loaded: false,
+    }));
+    const deepTree = ancestors.reduceRight<Entry[]>((children, path) => [
+      { path, name: "sub", is_dir: true, children },
+    ], folders);
+    const files = ["one.md", "two.md"].map((name, i) => ({
+      path: `${folders[i].path}/${name}`, name, is_dir: false, children: [],
+    }));
+    vi.mocked(readTree).mockResolvedValue(deepTree);
+    vi.mocked(readDirs).mockResolvedValueOnce([[files[0]]]).mockResolvedValueOnce([[files[1]]]);
+    const deepest = () => ancestors.reduce((entries) => entries[0].children, folder.tree);
+
+    await act(() => folder.openFolder(first));
+    await act(() => folder.loadDirectory(folders[0].path));
+    expect(deepest()[0].children).toEqual([files[0]]);
+    expect(deepest()[1]).toBe(folders[1]);
+    await act(() => folder.loadDirectory(folders[1].path));
+    expect(deepest().map((e) => e.children)).toEqual([[files[0]], [files[1]]]);
   });
 });

@@ -61,7 +61,7 @@ export function useLiveReload(
         if (previousRoot) open.add(pathKey(previousRoot));
         const cands = change.paths.filter((c) => {
           const key = pathKey(c);
-          return !open.has(key) && !previous.has(key);
+          return !open.has(key) && !previous.get(c);
         }).slice(0, 20);
         const ancestors = new Map(gone.map((g) => [g, matchedAncestor(change.paths, g)]));
         const folders = [...new Set([...ancestors].flatMap(([g, anc]) =>
@@ -101,7 +101,7 @@ export function useLiveReload(
               const previous = t.reads?.[side];
               const force = forced.has(path) || undefined;
               if (!result || prior[side] !== path || prior[key] !== t[key] || prior.reads?.[side] !== previous) continue;
-              if (result.info || previous?.error || result.error.code === "large_file" || result.error.code === "too_large") {
+              if (result.info || previous?.error || result.error.code === "not_found" || result.error.code === "large_file" || result.error.code === "too_large") {
                 next = receiveDiffText(next, side, result, result.info ? force : previous?.force);
               }
             }
@@ -159,7 +159,7 @@ export function useLiveReload(
           let plan: string[] | "all" = "all";
           if (!all) {
             const st = await statPaths(paths).catch(() => null);
-            if (st) plan = dirsToReread(root, indexTree(treeRef.current), paths, new Map(paths.map((p, i) => [pathKey(p), st[i]])));
+            if (st) plan = dirsToReread(root, indexTree(treeRef.current), paths, new Map(paths.map((p, i) => [p, st[i]])));
           }
           if (folderLoadRef.current !== load) break;
           if (plan === "all") {

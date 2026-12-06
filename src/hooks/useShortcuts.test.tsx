@@ -66,7 +66,7 @@ describe("useShortcuts", () => {
         recordJump: vi.fn(),
       },
       { findInPane: vi.fn(), toggleMode: vi.fn() },
-      { actions: { current: {} }, run },
+      { actions: { current: {} }, run, isExiting: () => false },
       vi.fn(),
       vi.fn(),
       vi.fn(),
@@ -88,6 +88,8 @@ describe("useMenuActions", () => {
       vi.fn(),
       vi.fn(),
       vi.fn(),
+      vi.fn(),
+      () => false,
     ));
     return { run, closeActiveTab };
   }

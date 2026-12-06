@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { type Layout } from "react-resizable-panels";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask as askDialog } from "@tauri-apps/plugin-dialog";
-import { type useUnsavedDialog } from "../components/Dialogs";
+import { type UnsavedChoice, type useUnsavedDialog } from "../components/Dialogs";
 import { type DiskStamp, parseFileError, readTextResult, writeText } from "../lib/api";
 import { type DragItem, type DropTarget, setDropHandler, setTabCountReader } from "../lib/dnd";
 import { type PresetLayout, type Side, PRESET_COUNT, leaves, newNodeId, setSizes, splitLeaf } from "../lib/layout";
@@ -243,20 +243,20 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     }
   };
 
-  /** 未保存のタブがあれば確認する。true なら続けてよい */
+  /** 未保存のタブがあれば確認し、保存できなかったときも操作を取り消す。 */
   const confirmDirty = useCallback(
-    async (tabs: Tab[]): Promise<boolean> => {
+    async (tabs: Tab[], signal?: AbortSignal): Promise<UnsavedChoice> => {
       const dirty = tabs.filter(isDirty);
-      if (!dirty.length) return true;
+      if (!dirty.length) return "save";
       const c = await ask(
         dirty.length === 1 ? `「${tabTitle(dirty[0])}」の変更を保存しますか？` : `${dirty.length} 個のファイルに未保存の変更があります。保存しますか？`,
         "保存しないと、変更は失われます。",
+        signal,
       );
-      if (c === "cancel") return false;
       if (c === "save") {
-        for (const t of dirty) if (!(await saveTab(t.id))) return false;
+        for (const t of dirty) if (signal?.aborted || !(await saveTab(t.id, signal))) return "cancel";
       }
-      return true;
+      return c;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ask],
@@ -276,8 +276,9 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
 
   const saving = useRef(new Set<string>());
   /** タブを保存する。同じファイルを開いているほかのタブ（未編集のもの）にも反映する */
-  const saveTab = useCallback(async (tabId: string): Promise<boolean> => {
-    const t = allTabs(wsRef.current).find((x) => x.id === tabId);
+  const saveTab = useCallback(async (tabId: string, signal?: AbortSignal): Promise<boolean> => {
+    const tabs = allTabs(wsRef.current);
+    const t = tabs.find((x) => x.id === tabId);
     if (!t || t.kind !== "doc") return true;
     if (!isDirty(t)) return true;
     if (t.readError) {
@@ -289,7 +290,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     // 確認中にファイルの状態が変わったら、次の保存で確認し直す。
     const currentForSave = () => {
       const current = allTabs(wsRef.current).find((x) => x.id === tabId);
-      if (current?.kind !== "doc" || current.path !== t.path || current.readError ||
+      if (signal?.aborted || current?.kind !== "doc" || current.path !== t.path || current.readError ||
           current.saved !== t.saved || current.encoding !== t.encoding || current.bom !== t.bom ||
           current.savedBom !== t.savedBom || current.diskStamp !== t.diskStamp ||
           current.lossy !== t.lossy || current.external !== t.external ||
@@ -299,12 +300,19 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     const confirmOverwrite = () => askDialog("外部で変更されたファイルを上書きしますか？", {
       title: "外部で変更されました", okLabel: "上書き", cancelLabel: "キャンセル",
     });
-    let expected = t.externalReadError ? undefined : t.external?.diskStamp ?? t.diskStamp;
+    let expected: DiskStamp | "missing" | undefined = t.deleted ? "missing" : t.externalReadError ? undefined : t.external?.diskStamp ?? t.diskStamp;
     let text: string;
     let diskStamp: DiskStamp;
     let format = { encoding: t.encoding, bom: t.bom };
+    let recreateParent: string | undefined;
     try {
-      if ((t.external || t.externalReadError) && !await confirmOverwrite()) return false;
+      if (t.external || t.externalReadError) {
+        if (!await confirmOverwrite()) return false;
+      } else if (tabs.some((x) => x.kind === "doc" && x.id !== tabId && x.path === t.path && isDirty(x))) {
+        if (!await askDialog("ほかのタブにもこのファイルの未保存の変更があります。このタブの変更を保存しますか？", {
+          title: "未保存の変更があります", okLabel: "保存", cancelLabel: "キャンセル",
+        })) return false;
+      }
       if ((t.lossy || t.external?.lossy) && !await askDialog("このファイルには読み取れなかったバイトがあり、保存すると元のバイトは失われます。保存しますか？", {
         title: "読み取れなかったバイト", okLabel: "保存", cancelLabel: "キャンセル",
       })) return false;
@@ -313,13 +321,21 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
         if (!current) return false;
         text = current.content;
         try {
-          diskStamp = await writeText(t.path, text, format, expected);
+          diskStamp = recreateParent
+            ? await writeText(t.path, text, format, "missing", recreateParent)
+            : await writeText(t.path, text, format, expected);
           break;
         } catch (error) {
-          const { code } = parseFileError(error);
-          if (code === "changed_on_disk" && expected) {
+          const { code, parent } = parseFileError(error);
+          if (code === "missing_parent" && parent && !recreateParent) {
+            if (!await askDialog(`フォルダを作り直して保存しますか？\n${parent}`, {
+              title: "保存先のフォルダが見つかりません", okLabel: "作り直して保存", cancelLabel: "キャンセル",
+            })) return false;
+            recreateParent = parent;
+          } else if (code === "changed_on_disk" && (expected || recreateParent)) {
             if (!await confirmOverwrite()) return false;
             expected = undefined;
+            recreateParent = undefined;
           } else if (code === "unrepresentable" && format.encoding) {
             if (!await askDialog(`この文字は ${format.encoding} で保存できません。UTF-8 で保存しますか？`, {
               title: "文字コードを変更", okLabel: "UTF-8 で保存", cancelLabel: "キャンセル",
@@ -342,9 +358,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
       mapTabs(w, (x): Tab => {
         if (x.kind === "doc" && x.path === t.path) {
           if (x.id === tabId) return { ...x, saved: text, ...clear };
-          const keepBom = x.savedBom !== undefined && !!x.bom !== !!format.bom;
-          const content = x.content === x.saved ? text : x.content;
-          return { ...x, content, saved: text, ...clear, ...(keepBom ? { bom: x.bom, savedBom: !!format.bom } : {}) };
+          return receiveDocText(x, result.info);
         }
         if (x.kind === "diff" && (x.left === t.path || x.right === t.path)) {
           const next = x.left === t.path ? receiveDiffText(x, "left", result, x.reads?.left?.force) : x;
@@ -366,7 +380,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
   const closeTab = async (paneId: string, tabIdx: number) => {
     const t = wsRef.current.panes[paneId]?.tabs[tabIdx];
     if (!t) return;
-    if (!(await confirmDirty([t]))) return;
+    if (await confirmDirty([t]) === "cancel") return;
     forgetScroll(t.id);
     apply((w) => {
       const r = closeTabIn(w, paneId, t.id, activeRef.current);
@@ -390,7 +404,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     const p = wsRef.current.panes[paneId];
     if (!p) return;
     const others = p.tabs.filter((_, i) => i !== keepIdx);
-    if (!(await confirmDirty(others))) return;
+    if (await confirmDirty(others) === "cancel") return;
     const keep = p.tabs[keepIdx];
     others.forEach((t) => forgetScroll(t.id));
     updatePane(paneId, (q) => ({ tabs: q.tabs.filter((t) => t.id === keep.id), active: 0 }));
@@ -461,7 +475,10 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     if (a?.kind !== "doc" || a.readError || b?.kind !== "doc" || b.readError) return;
     const tab: DiffTab = {
       id: newId(), kind: "diff", left: a.path, right: b.path, leftText: a.content, rightText: b.content,
-      reads: { left: { force: a.force }, right: { force: b.force } },
+      reads: {
+        left: { force: a.force, error: a.deleted ? parseFileError({ code: "not_found" }) : undefined },
+        right: { force: b.force, error: b.deleted ? parseFileError({ code: "not_found" }) : undefined },
+      },
     };
     updatePane(paneId, (p) => ({ tabs: [...p.tabs.slice(0, tabIdx + 1), tab, ...p.tabs.slice(tabIdx + 1)], active: tabIdx + 1 }));
     focusPane(paneId);

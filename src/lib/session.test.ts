@@ -77,10 +77,10 @@ describe("下書きの復元", () => {
     expect(restored.bom).toBe(!baseBom);
   });
 
-  it.each(["保存済み", "外部の内容", "編集中"])("復元時に開けなかったタブの下書きを残す（ディスクの本文: %s）", async (text) => {
-    vi.mocked(readTextResult).mockResolvedValue({ error: { code: "not_found", message: "ファイルが見つかりません。" } });
+  it.each(["保存済み", "外部の内容", "編集中"])("読み取り権限がないタブの下書きを残す（ディスクの本文: %s）", async (text) => {
+    vi.mocked(readTextResult).mockResolvedValue({ error: { code: "permission_denied", message: "ファイルへのアクセス権限がありません。" } });
     const doc = await restoreDoc({ ...savedTab, draft: "編集中", draftBase: "保存済み" });
-    expect(doc.readError?.code).toBe("not_found");
+    expect(doc.readError?.code).toBe("permission_denied");
 
     const info = textInfo(text);
     const reopened = receiveDocText(doc, info);
@@ -88,6 +88,15 @@ describe("下書きの復元", () => {
     expect(reopened.saved).toBe("保存済み");
     expect(reopened.readError).toBeUndefined();
     expect(reopened.external).toEqual(text === doc.saved ? undefined : info);
+  });
+
+  it("元ファイルが消えたら、空の下書きでも削除済みとして開き、下書きがなければ読み込みエラーを出す", async () => {
+    vi.mocked(readTextResult).mockResolvedValue({ error: { code: "not_found", message: "ファイルが見つかりません。" } });
+    const doc = await restoreDoc({ ...savedTab, draft: "", draftBase: "保存済み" });
+    expect(doc).toMatchObject({ content: "", saved: "保存済み", deleted: true });
+    expect(doc.readError).toBeUndefined();
+    expect(isDirty(doc)).toBe(true);
+    expect((await restoreDoc(savedTab)).readError?.code).toBe("not_found");
   });
 
   it("起動時にディスクの本文が変わっていても、下書きと比較元を残す", async () => {

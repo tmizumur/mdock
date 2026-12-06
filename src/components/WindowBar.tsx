@@ -36,10 +36,9 @@ type Props = {
   onLayout: (layout: PresetLayout) => void;
   onToggleSplit: (dir: "row" | "col") => void;
   onSettings: () => void;
-  beforeRestart: () => Promise<unknown>;
 };
 
-export default function WindowBar({ root, branch, error, layout, sidebarOpen, ready, onToggleSidebar, onPickFolder, onOpenFolder, onLayout, onToggleSplit, onSettings, beforeRestart }: Props) {
+export default function WindowBar({ root, branch, error, layout, sidebarOpen, ready, onToggleSidebar, onPickFolder, onOpenFolder, onLayout, onToggleSplit, onSettings }: Props) {
   useWindowFullscreen();
   const [recent, setRecent] = useState<string[] | null>(null);
   const [layoutMenu, setLayoutMenu] = useState<{ x: number; y: number } | null>(null);
@@ -129,7 +128,7 @@ export default function WindowBar({ root, branch, error, layout, sidebarOpen, re
       <button className="icon-btn toolbar-icon" onClick={onSettings} title="設定 (⌘,)" aria-label="設定">
         <Settings size={16} />
       </button>
-      <UpdateButton beforeRestart={beforeRestart} />
+      <UpdateButton />
       {layoutMenu && (
         <ContextMenu {...layoutMenu} items={[{ label: "左右に3分割", onClick: () => onLayout("cols3") }]}
           onClose={() => setLayoutMenu(null)} />
