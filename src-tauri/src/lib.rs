@@ -172,6 +172,31 @@ fn read_subtree(dir: &Path, root: &Path, max_depth: Option<usize>) -> Option<Vec
     Some(walk_dir(dir, 0, &mut ancestors, max_depth))
 }
 
+/// 表記が異なるパスでも、同じファイルを指しているかを確認する。
+#[tauri::command]
+async fn is_same_file(left: String, right: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths_refer_to_same_file(left.as_ref(), right.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        match (left.metadata(), right.metadata()) {
+            (Ok(left), Ok(right)) => text_file::same_file(&left, &right),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        left.canonicalize()
+            .is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fs, walk};
@@ -207,6 +232,31 @@ mod tests {
         assert_eq!(fs::read_to_string(&to).unwrap(), "source");
         let entry = fs::read_dir(&root.0).unwrap().next().unwrap().unwrap();
         assert_eq!(entry.file_name(), "A.md");
+    }
+
+    #[test]
+    fn tree_path_alias_must_refer_to_the_same_file() {
+        use super::paths_refer_to_same_file;
+
+        let root = super::text_file::tests::TempDir::new();
+        let entry = root.0.join("README.md");
+        let alias = root.0.join("readme.md");
+        let other = root.0.join("other.md");
+        fs::write(&entry, "本文").unwrap();
+        fs::write(&other, "本文").unwrap();
+
+        assert!(paths_refer_to_same_file(&entry, &entry));
+        assert!(!paths_refer_to_same_file(&entry, &other));
+        assert!(!paths_refer_to_same_file(
+            &entry,
+            &root.0.join("missing.md")
+        ));
+        if alias.exists() {
+            assert!(paths_refer_to_same_file(&entry, &alias));
+        } else {
+            fs::write(&alias, "本文").unwrap();
+            assert!(!paths_refer_to_same_file(&entry, &alias));
+        }
     }
 
     #[test]
@@ -1242,6 +1292,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_tree,
             read_dirs,
+            is_same_file,
             read_text,
             stat_paths,
             confirm_open_url,

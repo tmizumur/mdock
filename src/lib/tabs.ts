@@ -1,7 +1,7 @@
 /** ペインとタブの状態、セッション（session.json）の形式と移行 */
 
 import { type LayoutNode, type PresetLayout, PRESET_COUNT, leaves as leavesOf, presetLayout, validLayout } from "./layout";
-import type { DiskStamp, FileError, TextFormat, TextInfo, TextReadResult } from "./api";
+import { type DiskStamp, type FileError, type TextFormat, type TextInfo, type TextReadResult, dirname, norm } from "./api";
 
 import type { SearchLocation } from "./folderSearch";
 
@@ -134,6 +134,36 @@ export function settlePanePreviews(p: PaneState, enabled = true): PaneState {
 export const baseName = (p: string) => p.replace(/\\/g, "/").split("/").pop() ?? p;
 export const tabTitle = (t: Tab) => (t.kind === "doc" ? baseName(t.path) : `${baseName(t.left)} ↔ ${baseName(t.right)}`);
 
+/** 同名の別ファイルにだけ、区別に必要な親フォルダを添える。 */
+export function tabParentLabels(tabs: Tab[]): ReadonlyMap<string, string> {
+  const byName = new Map<string, Set<string>>();
+  for (const tab of tabs) {
+    if (tab.kind !== "doc") continue;
+    const name = baseName(tab.path);
+    const paths = byName.get(name) ?? new Set<string>();
+    paths.add(tab.path);
+    byName.set(name, paths);
+  }
+  const labels = new Map<string, string>();
+  for (const paths of byName.values()) {
+    if (paths.size < 2) continue;
+    const folders = Array.from(paths, (path) => {
+      const parent = norm(path).includes("/") ? dirname(path) || "/" : ".";
+      const parts = parent === "/" ? [parent] : parent.split("/");
+      const suffixes = parts.map((_, i) => parts.slice(i).join("/")).reverse();
+      return { path, parent, suffixes };
+    });
+    const counts = new Map<string, number>();
+    for (const { suffixes } of folders) {
+      for (const suffix of suffixes) counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
+    }
+    for (const { path, parent, suffixes } of folders) {
+      labels.set(path, suffixes.find((suffix) => counts.get(suffix) === 1) ?? parent);
+    }
+  }
+  return labels;
+}
+
 // ---- セッション ----
 
 export type SavedTab =
@@ -168,6 +198,8 @@ export type Session = {
   activePane: string;
   /** サイドバーとペイン全体の幅（react-resizable-panels の Layout） */
   sidebar?: Record<string, number>;
+  /** サイドバーの高さに対するアウトラインの割合（%） */
+  outlineHeight?: number;
 };
 
 export const defaultSession = (): Session => ({
@@ -246,6 +278,7 @@ export function migrateSession(s: any): Session | null {
       layout,
       activePane: ids.includes(s.activePane) ? s.activePane : ids[0],
       ...(s.sidebar && typeof s.sidebar === "object" ? { sidebar: s.sidebar } : {}),
+      ...(typeof s.outlineHeight === "number" && s.outlineHeight > 0 && s.outlineHeight < 100 ? { outlineHeight: s.outlineHeight } : {}),
     };
   }
   if (s.version === 3 && Array.isArray(s.panes)) return fromV3(s as V3);

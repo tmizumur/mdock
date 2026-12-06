@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator, type PanelImperativeHandle } from "react-resizable-panels";
 import FileTree, { ExplorerControls, type FileTreeHandle } from "./components/FileTree";
 import FolderSearch from "./components/FolderSearch";
@@ -22,10 +22,14 @@ import { useWorkspace, useWorkspaceDrop } from "./hooks/useWorkspace";
 import { useDragPos, useDrag } from "./lib/dnd";
 import { type LayoutNode } from "./lib/layout";
 import { clampSidebarWidth, PANES_MIN_WIDTH, restoreSidebarLayout, SIDEBAR_MIN_WIDTH, sidebarMaxWidth } from "./lib/sidebarWidth";
-import { type ViewMode, activeTab, emptyPane, textFormat } from "./lib/tabs";
+import { type ViewMode, activeTab, emptyPane, tabParentLabels, textFormat } from "./lib/tabs";
+import { allTabs } from "./lib/workspace";
 
 const SIDEBAR_SEPARATOR_WIDTH = 1;
 const SIDEBAR_DEFAULT_WIDTH = 264;
+const TREE_MIN_HEIGHT = 100;
+const OUTLINE_MIN_HEIGHT = 72;
+const OUTLINE_DEFAULT_HEIGHT = "32%";
 
 export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -56,19 +60,13 @@ export default function App() {
   const git = useGitStatus(root, settings.gitStatus, settings.statusBar);
   useWorkspaceDrop(workspace);
   const session = useRestoreSession(folder, workspace);
-  const { ready, sidebarLayout } = session;
+  const { ready, sidebarLayout, outlineHeight } = session;
   const { schedulePersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError);
   useWindowTitle(root);
   const { refreshTree } = useLiveReload(ready, folder, workspace);
   const pickFiles = useFileOpen(ready, folder, workspace, setError);
 
-  const paneActions = usePaneActions(workspace);
-  const { commands, menu, setMenu, openTabMenu, printPane } = paneActions;
   const closeSearch = useCallback(() => setSearchOpen(false), []);
-  const toggleSearch = () => setSearchOpen((open) => !open);
-  const quit = () => prepareAppExit().catch((e) => setError(`終了の確認に失敗しました。 ${e}`));
-  const actions = useMenuActions(workspace, pickFiles, pickFolder, printPane, setSettingsOpen, toggleSearch, quit, () => exitRequest.current !== null);
-  useShortcuts(workspace, paneActions, actions, updateSettings, setSettingsOpen, setError);
 
   useEffect(() => {
     const group = mainGroup.current;
@@ -85,6 +83,20 @@ export default function App() {
     sidebarPanel.current?.resize(clampSidebarWidth(width, sidebarMaxWidth(group.clientWidth), available));
   }, []);
 
+  const paneActions = usePaneActions(workspace, folder, {
+    revealInTree: (path) => {
+      if (sidebarPanel.current?.isCollapsed()) resizeSidebar(lastSidebarWidth.current);
+      closeSearch();
+      fileTree.current?.revealPath(path);
+    },
+    onError: setError,
+  });
+  const { commands, menu, setMenu, openTabMenu, printPane } = paneActions;
+  const toggleSearch = () => setSearchOpen((open) => !open);
+  const quit = () => prepareAppExit().catch((e) => setError(`終了の確認に失敗しました。 ${e}`));
+  const actions = useMenuActions(workspace, pickFiles, pickFolder, printPane, setSettingsOpen, toggleSearch, quit, () => exitRequest.current !== null);
+  useShortcuts(workspace, paneActions, actions, updateSettings, setSettingsOpen, setError);
+
   useEffect(() => {
     if (!searchOpen) return;
     if (sidebarPanel.current?.isCollapsed()) resizeSidebar(lastSidebarWidth.current);
@@ -96,12 +108,15 @@ export default function App() {
   }, [searchOpen, ready, closeSearch, resizeSidebar]);
 
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const tabParents = useMemo(() => tabParentLabels(allTabs(ws)), [ws]);
+  const savedOutlineHeight = outlineHeight.current;
 
   const renderPane = (i: string) => (
     <Pane
       key={i}
       idx={i}
       pane={ws.panes[i] ?? emptyPane()}
+      tabParents={tabParents}
       active={activeIdx === i}
       onOutline={setOutline}
       rootDir={root}
@@ -214,33 +229,44 @@ export default function App() {
               setSidebarOpen(size.asPercentage > 0);
             }}>
             <aside className="sidebar">
-              <div className="sidebar-explorer" inert={searchOpen}>
-                {root ? (
-                  <FileTree
-                    key={root}
-                    ref={fileTree}
-                    root={root}
-                    entries={tree}
-                    openPaths={visiblePaths}
-                  activePath={currentTab?.kind === "doc" ? currentTab.path : undefined}
-                    onOpen={(path, otherPane, newTab, action) => onTreeOpen(path, otherPane, newTab, undefined, action)}
-                    onLoadDirectory={loadDirectory}
-                    onChanged={refreshTree}
-                    onRenamed={onRenamed}
-                    onError={setError}
-                    git={git.lookup}
-                  />
-                ) : (
-                  <>
-                    <ExplorerControls />
-                    <div className="tree-empty">
-                      <button className="btn" onClick={pickFolder}>フォルダを開く</button>
-                      <small>ここにフォルダをドロップしても開けます</small>
-                    </div>
-                  </>
-                )}
-                <Outline outline={activeOutline} tabKey={currentTab?.id} />
-              </div>
+              <Group orientation="vertical" className="sidebar-explorer" inert={searchOpen} disabled={searchOpen || !sidebarOpen}
+                defaultLayout={savedOutlineHeight === undefined ? undefined : { tree: 100 - savedOutlineHeight, outline: savedOutlineHeight }}
+                onLayoutChanged={(layout, { requestedLayout }) => {
+                  outlineHeight.current = requestedLayout?.outline ?? layout.outline;
+                  schedulePersist();
+                }}
+              >
+                <Panel id="tree" className="sidebar-tree" minSize={TREE_MIN_HEIGHT}>
+                  {root ? (
+                    <FileTree
+                      key={root}
+                      ref={fileTree}
+                      root={root}
+                      entries={tree}
+                      openPaths={visiblePaths}
+                      activePath={currentTab?.kind === "doc" ? currentTab.path : undefined}
+                      onOpen={(path, otherPane, newTab, action) => onTreeOpen(path, otherPane, newTab, undefined, action)}
+                      onLoadDirectory={loadDirectory}
+                      onChanged={refreshTree}
+                      onRenamed={onRenamed}
+                      onError={setError}
+                      git={git.lookup}
+                    />
+                  ) : (
+                    <>
+                      <ExplorerControls />
+                      <div className="tree-empty">
+                        <button className="btn" onClick={pickFolder}>フォルダを開く</button>
+                        <small>ここにフォルダをドロップしても開けます</small>
+                      </div>
+                    </>
+                  )}
+                </Panel>
+                <Separator className="sep sep-h" aria-label="アウトラインの高さを変更" />
+                <Panel id="outline" defaultSize={OUTLINE_DEFAULT_HEIGHT} minSize={OUTLINE_MIN_HEIGHT}>
+                  <Outline outline={activeOutline} tabKey={currentTab?.id} />
+                </Panel>
+              </Group>
               {searchOpen && (
                 <FolderSearch key={root ?? ""} root={root} onClose={closeSearch}
                   onOpen={(path, line, otherPane) => onTreeOpen(path, otherPane, false, line)}

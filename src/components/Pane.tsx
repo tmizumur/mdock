@@ -24,6 +24,7 @@ type Props = {
   /** ペイン ID（分割ツリーの葉） */
   idx: string;
   pane: PaneState;
+  tabParents: ReadonlyMap<string, string>;
   active: boolean;
   rootDir: string | null;
   onOutline: (value: PaneOutline) => void;
@@ -116,6 +117,7 @@ export default function Pane(props: Props) {
       <TabBar
         paneId={idx}
         pane={pane}
+        tabParents={props.tabParents}
         onActivate={props.onActivateTab}
         onClose={props.onCloseTab}
         onPin={props.onPinTab}

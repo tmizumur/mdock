@@ -39,6 +39,7 @@ it.each(modes)("%s のとき、現在の表示モードを示し、別のモー�
     <Pane
       idx="pane"
       pane={{ tabs: [tab], active: 0 }}
+      tabParents={new Map()}
       active
       rootDir={null}
       printTarget={false}
