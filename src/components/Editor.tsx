@@ -217,8 +217,10 @@ const Editor = forwardRef<EditorHandle, Props>(function Editor({ value, searchLo
       if (!v) return;
       handledSearchLocations.add(searchLocation);
       const doc = v.state.doc;
-      const line = doc.line(Math.min(searchLocation.line + 1, doc.lines));
+      if (searchLocation.line >= doc.lines) return;
+      const line = doc.line(searchLocation.line + 1);
       const match = sourceMatch(line.text, searchLocation);
+      if (searchLocation.length ? !match : searchLocation.column > line.length) return;
       const from = match ? line.from + searchLocation.column : line.from;
       const decoration = match
         ? Decoration.mark({ class: "cm-folder-search-match" }).range(from, from + match.length)

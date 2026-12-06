@@ -1,4 +1,4 @@
-import MarkdownIt from "markdown-it";
+import MarkdownIt, { type Token } from "markdown-it";
 import anchor from "markdown-it-anchor";
 import footnote from "markdown-it-footnote";
 import GithubSlugger from "github-slugger";
@@ -90,6 +90,7 @@ const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const COPY_BTN = `<button class="copy-btn" type="button" title="コードをコピー">コピー</button>`;
+const sourceLineAttrs = ([start, end]: [number, number]) => ` data-line="${start}" data-line-end="${end}"`;
 
 type Env = { base?: string; sanitizeDocument?: boolean; slugger?: GithubSlugger };
 
@@ -131,7 +132,7 @@ export function loadMath(): Promise<void> {
           const html = render(tokens, idx, options, env, self);
           const token = tokens[idx];
           return token.map && token.level === 0
-            ? html.replace(/^<p(?= class="katex-block\b)/, `<p data-line="${token.map[0]}"`)
+            ? html.replace(/^<p(?= class="katex-block\b)/, `<p${sourceLineAttrs(token.map)}`)
             : html;
         };
       }
@@ -146,7 +147,7 @@ md.renderer.rules.fence = (tokens, idx, _options, env) => {
   const token = tokens[idx];
   const lang = token.info.trim().split(/\s+/)[0] ?? "";
   const code = token.content;
-  const line = token.map ? ` data-line="${token.map[0]}"` : "";
+  const line = token.map ? sourceLineAttrs(token.map) : "";
   if (lang === "mermaid") {
     const svg = !(env as Env | undefined)?.sanitizeDocument && mermaidCache.get(code);
     if (svg) return `<div class="mermaid-block" data-processed="1"${line}>${svg}</div>`;
@@ -220,9 +221,10 @@ md.block.ruler.before("table", "front_matter", (state, start, end, silent) => {
 });
 
 md.renderer.rules.front_matter = (tokens, idx) => {
-  const rows = tokens[idx].meta!.rows as FrontMatterRow[];
+  const token = tokens[idx];
+  const rows = token.meta!.rows as FrontMatterRow[];
   const body = rows.map(([key, lines]) => `<tr><th scope="row">${escapeHtml(key)}</th><td>${escapeHtml(lines.join("\n"))}</td></tr>`).join("");
-  return `<details class="front-matter" data-line="0"><summary>フロントマター</summary><table><tbody>${body}</tbody></table></details>\n`;
+  return `<details class="front-matter"${sourceLineAttrs(token.map!)}><summary>フロントマター</summary><table><tbody>${body}</tbody></table></details>\n`;
 };
 
 const alertIcons = {
@@ -285,17 +287,27 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
   return defaultImage(tokens, idx, options, env, self);
 };
 
+function headingText(inline: Token) {
+  const text = inline.children?.filter((t) => t.type === "text" || t.type === "code_inline").map((t) => t.content).join("").trim();
+  return text || inline.content;
+}
+
 // ブロック要素に元の Markdown の行番号を付ける（スクロール同期用）
 for (const name of ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open", "table_open", "blockquote_open", "alert_open", "hr", "html_block", "code_block"]) {
   const orig = md.renderer.rules[name];
   md.renderer.rules[name] = (tokens, idx, options, env, self) => {
     const t = tokens[idx];
+    if (t.map && name === "heading_open") {
+      t.attrSet("data-heading-name", headingText(tokens[idx + 1]));
+      if (t.level !== 0) t.attrSet("data-heading-line", String(t.map[0]));
+    }
     if (t.map && t.level === 0) {
       if (name === "html_block") {
         const html = orig ? orig(tokens, idx, options, env, self) : t.content;
-        return `<div data-line="${t.map[0]}">${html}</div>`;
+        return `<div${sourceLineAttrs(t.map)}>${html}</div>`;
       }
       t.attrSet("data-line", String(t.map[0]));
+      t.attrSet("data-line-end", String(t.map[1]));
     }
     return orig ? orig(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options);
   };
@@ -413,9 +425,7 @@ export function markdownHeadings(src: string) {
   const tokens = md.parse(src, {});
   return tokens.flatMap((token, i) => {
     if (token.type !== "heading_open" || !token.map) return [];
-    const inline = tokens[i + 1];
-    const text = inline.children?.filter((t) => t.type === "text" || t.type === "code_inline").map((t) => t.content).join("").trim();
-    return [{ level: Number(token.tag[1]), text: text || inline.content, line: token.map[0] }];
+    return [{ level: Number(token.tag[1]), text: headingText(tokens[i + 1]), line: token.map[0] }];
   });
 }
 

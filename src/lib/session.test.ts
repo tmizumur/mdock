@@ -37,6 +37,17 @@ describe("仮のタブの保存と復元", () => {
   });
 });
 
+it("保存した差分タブのスクロール位置と展開状態を復元先のタブに引き継ぐ", async () => {
+  vi.mocked(readTextResult).mockResolvedValue({ info: textInfo("本文") });
+  const saved = saveTabState({
+    id: "diff", kind: "diff", left: "/before.md", right: "/after.md", leftText: "変更前", rightText: "本文", expanded: [0, 23],
+  }, 456);
+  const scrolls = new Map<string, number>();
+  const { tabs: [tab] } = await restorePane({ tabs: [JSON.parse(JSON.stringify(saved))], active: 0 }, scrolls);
+  expect(tab).toMatchObject({ kind: "diff", expanded: [0, 23] });
+  expect(scrolls.get(tab.id)).toBe(456);
+});
+
 describe("下書きの復元", () => {
   beforeEach(() => vi.resetAllMocks());
 

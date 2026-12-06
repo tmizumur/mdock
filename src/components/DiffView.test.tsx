@@ -6,21 +6,35 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiffTab } from "../lib/tabs";
 import DiffView from "./DiffView";
 
-vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: ({ count, getItemKey }: { count: number; getItemKey: (index: number) => string }) => ({
-    getTotalSize: () => count * 19,
-    getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: getItemKey(index), start: index * 19 })),
-    measureElement: () => {},
-  }),
-}));
+vi.mock("@tanstack/react-virtual", async (importOriginal) => {
+  const { useVirtualizer } = await importOriginal<typeof import("@tanstack/react-virtual")>();
+  const viewport = { width: 500, height: 190 };
+  function useVirtualizerWithLayout(options: Parameters<typeof useVirtualizer<HTMLDivElement, HTMLElement>>[0]) {
+    return useVirtualizer({
+      ...options,
+      initialRect: viewport,
+      observeElementRect: (_instance, report) => report(viewport),
+      measureElement: () => 19,
+      scrollToFn: (offset, { adjustments = 0 }, { scrollElement }) => {
+        if (!scrollElement) return;
+        const rows = scrollElement.querySelector<HTMLElement>(".diff-rows");
+        const max = Math.max(0, Number.parseFloat(rows?.style.height ?? "0") - viewport.height);
+        scrollElement.scrollTop = Math.min(offset + adjustments, max);
+      },
+    });
+  }
+  return { useVirtualizer: useVirtualizerWithLayout };
+});
 
 describe("差分表示", () => {
   let host: HTMLDivElement;
   let view: Root;
+  const onScroll = vi.fn<(top: number) => void>();
+  const onExpand = vi.fn<(expanded: number[]) => void>();
 
-  function show(leftText: string, rightText: string) {
-    const tab: DiffTab = { id: "diff", kind: "diff", left: "/w/left.md", right: "/w/right.md", leftText, rightText };
-    act(() => view.render(<DiffView tab={tab} />));
+  function show(leftText: string, rightText: string, initialScroll = 0, expanded?: number[]) {
+    const tab: DiffTab = { id: "diff", kind: "diff", left: "/w/left.md", right: "/w/right.md", leftText, rightText, expanded };
+    act(() => view.render(<DiffView tab={tab} initialScroll={initialScroll} onScroll={onScroll} onExpand={onExpand} />));
   }
 
   async function finishCalculation() {
@@ -28,6 +42,8 @@ describe("差分表示", () => {
   }
 
   beforeEach(() => {
+    onScroll.mockClear();
+    onExpand.mockClear();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("Worker", undefined);
     vi.useFakeTimers();
@@ -108,5 +124,50 @@ describe("差分表示", () => {
     await finishCalculation();
     expect(host.querySelector(".diff-body")).toBe(body);
     expect(host.querySelector(".diff-row .code.add")?.textContent).toBe("新しい内容");
+  });
+
+  it("スクロール位置を記録し、開き直した差分の計算が終わったら復元する", async () => {
+    const right = "追加行\n".repeat(100);
+    const body = () => host.querySelector<HTMLDivElement>(".diff-body")!;
+    show("", right, 380);
+    expect(body().scrollTop).toBe(0);
+    await finishCalculation();
+    expect(body().scrollTop).toBe(380);
+
+    act(() => {
+      body().scrollTop = 1330;
+      body().dispatchEvent(new Event("scroll"));
+    });
+    expect(onScroll).toHaveBeenCalledWith(1330);
+    act(() => view.render(null));
+    show("", right, onScroll.mock.lastCall![0]);
+    await finishCalculation();
+    expect(body().scrollTop).toBe(1330);
+    expect(host.querySelector('.diff-row[data-index="70"]')).not.toBeNull();
+  });
+
+  it("差分を開き直すと、展開した共通行までのスクロール位置が戻る", async () => {
+    const same = Array.from({ length: 100 }, (_, index) => `共通 ${index + 1}\n`).join("");
+    const left = `変更前\n${same}末尾の変更前\n`;
+    const right = `変更後\n${same}末尾の変更後\n`;
+    const body = () => host.querySelector<HTMLDivElement>(".diff-body")!;
+    show(left, right);
+    await finishCalculation();
+    act(() => host.querySelector<HTMLButtonElement>(".diff-fold")!.click());
+
+    const position = 19 * 70;
+    act(() => {
+      body().scrollTop = position;
+      body().dispatchEvent(new Event("scroll"));
+    });
+    expect(onExpand).toHaveBeenCalledWith([4]);
+    expect(onScroll).toHaveBeenCalledWith(position);
+    act(() => view.render(null));
+
+    show(left, right, onScroll.mock.lastCall![0], onExpand.mock.lastCall![0]);
+    await finishCalculation();
+    expect(host.querySelector(".diff-fold")).toBeNull();
+    expect(body().scrollTop).toBe(position);
+    expect(host.querySelector('.diff-row[data-index="70"]')?.textContent).toContain("共通 70");
   });
 });

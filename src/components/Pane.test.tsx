@@ -45,6 +45,7 @@ it.each(modes)("%s のとき、現在の表示モードを示し、別のモー�
       scrollOf={() => 0}
       onOutline={noop}
       onScroll={noop}
+      onDiffExpand={noop}
       onPreviewScroll={noop}
       onFocus={noop}
       onActivateTab={noop}

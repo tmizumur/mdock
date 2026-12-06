@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ListFilter, X } from "lucide-react";
-import { type OutlineHeading, outlineRows, visibleCurrent } from "../lib/outline";
+import { type FoldedHeadings, type OutlineHeading, outlineRows, restoreFolds, visibleCurrent } from "../lib/outline";
 
 export type { OutlineHeading };
 
@@ -11,7 +11,7 @@ export type OutlineState = {
 };
 
 /** タブごとの折りたたみ状態（メモリ上だけ。保存はしない） */
-const collapsedByTab = new Map<string, Set<number>>();
+const collapsedByTab = new Map<string, FoldedHeadings>();
 
 export default function Outline({ outline, tabKey }: { outline: OutlineState | undefined; tabKey?: string }) {
   const list = useRef<HTMLUListElement>(null);
@@ -20,16 +20,25 @@ export default function Outline({ outline, tabKey }: { outline: OutlineState | u
   const [filter, setFilter] = useState("");
   // 折りたたみを変えたら描き直す（状態そのものは collapsedByTab に持つ）
   const [, setVersion] = useState(0);
-  const collapsed = (tabKey && collapsedByTab.get(tabKey)) || new Set<number>();
   const headings = useMemo(() => outline?.headings ?? [], [outline?.headings]);
+  const saved = tabKey ? collapsedByTab.get(tabKey) : undefined;
+  const collapsed = useMemo(() => saved ? restoreFolds(saved, headings) : new Set<number>(), [headings, saved]);
   const rows = outlineRows(headings, filtering ? filter : "", collapsed);
   const current = visibleCurrent(headings, rows, outline?.current ?? -1);
+
+  useLayoutEffect(() => {
+    // タブを開いた直後は、見出しを測る前に空の一覧が届く。
+    if (!tabKey || !headings.length || !saved || saved.headings === headings) return;
+    if (collapsed.size) collapsedByTab.set(tabKey, { headings, indices: collapsed });
+    else collapsedByTab.delete(tabKey);
+  }, [tabKey, saved, headings, collapsed]);
 
   const toggle = (i: number) => {
     if (!tabKey) return;
     const next = new Set(collapsed);
     if (!next.delete(i)) next.add(i);
-    collapsedByTab.set(tabKey, next);
+    if (next.size) collapsedByTab.set(tabKey, { headings, indices: next });
+    else collapsedByTab.delete(tabKey);
     setVersion((v) => v + 1);
   };
   const closeFilter = () => {

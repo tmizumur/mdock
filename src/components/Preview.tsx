@@ -355,7 +355,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
 
   // フォルダ検索で開いた行へ移動し、一致箇所を一時的に強調する。
   useEffect(() => {
-    if (!line || handledSearchLocations.has(line)) return;
+    if (!line || source !== content || handledSearchLocations.has(line)) return;
     let clear: (() => void) | undefined;
     let timer: number | undefined;
     const frame = requestAnimationFrame(() => {
@@ -363,10 +363,12 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       renderAll();
       const target = previewSearchBlock(ref.current, line.line);
       if (!target) return;
-      handledSearchLocations.add(line);
       const { block, blockLine } = target;
       const lines = source.split(/\r\n?|\n/);
-      const match = sourceMatch(lines[line.line] ?? "", line) ? line.matchText : "";
+      const text = lines[line.line];
+      if (text === undefined || (line.length ? !sourceMatch(text, line) : line.column > text.length)) return;
+      handledSearchLocations.add(line);
+      const match = line.matchText;
       const index = previewMatchIndex(lines, blockLine, line, match);
       const highlightId = `${id}-folder-search`;
       const highlight = () => {
@@ -400,7 +402,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       window.clearTimeout(timer);
       clear?.();
     };
-  }, [id, line, source, scroller, onAnchorScrolled, renderAll]);
+  }, [id, line, content, source, scroller, onAnchorScrolled, renderAll]);
 
   // ファイル内検索
   const query = find?.query ?? "";

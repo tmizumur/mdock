@@ -4,8 +4,13 @@ import { computeDiff } from "../lib/diffClient";
 import { countLines, foldRows, type Result, type Row } from "../lib/diffRows";
 import type { DiffTab } from "../lib/tabs";
 
+type ScrollProps = { initialScroll: number; onScroll: (top: number) => void };
+
 /** 2つのファイルの差分を左右に並べて表示する */
-export default function DiffView({ tab }: { tab: DiffTab }) {
+export default function DiffView({ tab, initialScroll, onScroll, onExpand }: {
+  tab: DiffTab;
+  onExpand: (expanded: number[]) => void;
+} & ScrollProps) {
   const { leftText, rightText } = tab;
   const [completed, setCompleted] = useState<{ leftText: string; rightText: string; result: Result }>();
   const result = completed?.leftText === leftText && completed.rightText === rightText ? completed.result : undefined;
@@ -46,7 +51,8 @@ export default function DiffView({ tab }: { tab: DiffTab }) {
         </span>
       </div>
       {diff ? (
-        <DiffRows rows={diff.rows} />
+        <DiffRows rows={diff.rows} initialScroll={initialScroll} onScroll={onScroll}
+          initialExpanded={tab.expanded} onExpand={result ? onExpand : undefined} />
       ) : (
         <div className="diff-body">
           <div className="diff-status" role="status">
@@ -60,10 +66,14 @@ export default function DiffView({ tab }: { tab: DiffTab }) {
   );
 }
 
-function DiffRows({ rows }: { rows: Row[] }) {
+function DiffRows({ rows, initialScroll, onScroll, initialExpanded, onExpand }: {
+  rows: Row[];
+  initialExpanded?: number[];
+  onExpand?: (expanded: number[]) => void;
+} & ScrollProps) {
   const scroller = useRef<HTMLDivElement>(null);
   // 展開状態は、差分（rows）が変わったら空に戻す
-  const [state, setState] = useState<{ rows: Row[]; expanded: ReadonlySet<number> }>(() => ({ rows, expanded: new Set() }));
+  const [state, setState] = useState<{ rows: Row[]; expanded: ReadonlySet<number> }>(() => ({ rows, expanded: new Set(initialExpanded) }));
   const expanded = useMemo(() => state.rows === rows ? state.expanded : new Set<number>(), [state, rows]);
   const items = useMemo(() => foldRows(rows, 3, expanded), [rows, expanded]);
   const getItemKey = useCallback((index: number) => {
@@ -77,10 +87,11 @@ function DiffRows({ rows }: { rows: Row[] }) {
     getScrollElement: () => scroller.current,
     estimateSize: () => 19,
     overscan: 20,
+    initialOffset: initialScroll,
   });
 
   return (
-    <div className="diff-body" ref={scroller}>
+    <div className="diff-body" ref={scroller} onScroll={(event) => onScroll(event.currentTarget.scrollTop)}>
       <div className="diff-rows" style={{ height: virtualizer.getTotalSize() }}>
         {virtualizer.getVirtualItems().map(({ index, key, start }) => {
           const item = items[index];
@@ -89,7 +100,11 @@ function DiffRows({ rows }: { rows: Row[] }) {
             return (
               <button type="button" className="diff-fold" key={key} style={style}
                 data-index={index} ref={virtualizer.measureElement}
-                onClick={() => setState({ rows, expanded: new Set([...expanded, item.id]) })}>
+                onClick={() => {
+                  const next = new Set([...expanded, item.id]);
+                  setState({ rows, expanded: next });
+                  onExpand?.([...next]);
+                }}>
                 ⋯ {item.count} 行の変更なし
               </button>
             );

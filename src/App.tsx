@@ -50,7 +50,7 @@ export default function App() {
     openFile, retryRead, saveTab, closeTab, resetLayout, toggleSplit, onRenamed, onTreeOpen, onSplitResized,
   } = workspace;
   const folder = useFolder(workspace, setError);
-  const { root, tree, watchedRoot, pickFolder, openFolder, loadDirectory } = folder;
+  const { root, tree, pickFolder, openFolder, loadDirectory } = folder;
 
   // リスナーはこの順に登録する
   const git = useGitStatus(root, settings.gitStatus, settings.statusBar);
@@ -59,7 +59,7 @@ export default function App() {
   const { ready, sidebarLayout } = session;
   const { schedulePersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError);
   useWindowTitle(root);
-  const { watchKey, watchedFiles, refreshTree } = useLiveReload(ready, folder, workspace);
+  const { refreshTree } = useLiveReload(ready, folder, workspace);
   const pickFiles = useFileOpen(ready, folder, workspace, setError);
 
   const paneActions = usePaneActions(workspace);
@@ -111,6 +111,7 @@ export default function App() {
         scrolls.current.set(id, top);
         schedulePersist();
       }}
+      onDiffExpand={(id, expanded) => updateActiveTab(i, (t) => t.kind === "diff" && t.id === id ? { ...t, expanded } : t)}
       onPreviewScroll={(id, top) => previewScrolls.current.set(id, top)}
       onFocus={() => activeRef.current !== i && focusPane(i)}
       onActivateTab={(k) => updatePane(i, (p) => ({ ...p, active: k }))}
@@ -260,7 +261,6 @@ export default function App() {
       )}
       {settings.statusBar && (
         <StatusBar
-          live={root ? watchedRoot === root : !!watchKey && watchedFiles === watchKey}
           branch={git.branch}
           modified={git.modified}
           added={git.added}

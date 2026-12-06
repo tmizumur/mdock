@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CaseSensitive, ChevronDown, ChevronRight, Regex, X } from "lucide-react";
-import { cancelFolderSearch, MAX_SEARCH_RESULTS, searchFolder, splitMatch, type FolderSearchResults, type SearchLocation } from "../lib/folderSearch";
+import { cancelFolderSearch, MAX_SEARCH_RESULTS, mergeSearchResults, searchChangePaths, searchFolder, splitMatch, withoutSearchPaths, type FolderSearchResults, type SearchLocation } from "../lib/folderSearch";
+import { FILES_CHANGED } from "../lib/liveReload";
 
 type Props = {
   root: string | null;
@@ -16,37 +17,84 @@ export default function FolderSearch({ root, onClose, onOpen }: Props) {
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const requests = useRef<{ timer?: number; id: number }>({ id: 0 });
-
-  const key = JSON.stringify([query, caseSensitive, regex]);
-  const run = useCallback(() => {
-    const pending = requests.current;
-    window.clearTimeout(pending.timer);
-    if (!root || !query) return;
-    const id = ++pending.id;
-    setResponse({ key });
-    searchFolder(root, query, caseSensitive, regex).then(
-      (results) => { if (pending.id === id) setResponse({ key, results }); },
-      (error) => { if (pending.id === id) setResponse({ key, error: String(error) }); },
-    );
-  }, [root, query, caseSensitive, regex, key]);
+  const runNow = useRef<() => void>(undefined);
+  const key = JSON.stringify([root, query, caseSensitive, regex]);
 
   useEffect(() => {
-    if (!query) return;
-    const pending = requests.current;
-    pending.timer = window.setTimeout(run, 250);
-    return () => {
-      window.clearTimeout(pending.timer);
-      pending.id++;
+    if (!root || !query) return;
+    let active = true;
+    let running = false;
+    let rescan = true;
+    let results: FolderSearchResults | undefined;
+    let inFlight: string[] = [];
+    const pending = new Set<string>();
+
+    const publish = () => {
+      // 読み直しが終わるまで、行番号が古い可能性のある結果からは開けないようにする。
+      setResponse({ key, results: results && !rescan ? withoutSearchPaths(results, [...inFlight, ...pending]) : undefined });
     };
-  }, [query, run]);
+    const run = async () => {
+      if (running) return;
+      running = true;
+      // 検索中に届いた変更は、結果が返ったあとにまとめて読み直す。
+      while (active && (rescan || pending.size)) {
+        const previous = rescan ? undefined : results;
+        inFlight = previous ? [...pending] : [];
+        results = previous;
+        rescan = false;
+        pending.clear();
+        try {
+          const update = await searchFolder(root, query, caseSensitive, regex, previous ? inFlight : undefined);
+          if (!active) break;
+          results = previous ? mergeSearchResults(previous, inFlight, update) : update;
+          inFlight = [];
+          if (!results) rescan = true;
+          publish();
+        } catch (error) {
+          if (!active) break;
+          inFlight = [];
+          results = undefined;
+          if (!rescan && !pending.size) setResponse({ key, error: String(error) });
+        }
+      }
+      running = false;
+    };
+
+    publish();
+    let timer: number | undefined = window.setTimeout(() => {
+      timer = undefined;
+      void run();
+    }, 250);
+    runNow.current = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
+      rescan = true;
+      publish();
+      void run();
+    };
+    const onChange = ({ detail }: WindowEventMap[typeof FILES_CHANGED]) => {
+      const paths = searchChangePaths(root, detail.paths);
+      if (!detail.rescan && !paths.length) return;
+      rescan ||= detail.rescan || paths.includes(root);
+      for (const path of paths) pending.add(path);
+      publish();
+      if (timer === undefined) void run();
+    };
+    window.addEventListener(FILES_CHANGED, onChange);
+    return () => {
+      active = false;
+      runNow.current = undefined;
+      window.clearTimeout(timer);
+      window.removeEventListener(FILES_CHANGED, onChange);
+    };
+  }, [root, query, caseSensitive, regex, key]);
 
   useEffect(() => {
     input.current?.focus();
     return () => { void cancelFolderSearch().catch(() => {}); };
   }, []);
 
-  const current = query && response?.key === key ? response : undefined;
+  const current = root && query && response?.key === key ? response : undefined;
   const results = current?.results;
   const error = current?.error;
 
@@ -72,7 +120,7 @@ export default function FolderSearch({ root, onClose, onOpen }: Props) {
             if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter") {
               e.preventDefault();
-              run();
+              runNow.current?.();
             } else if (e.key === "ArrowDown") {
               const first = list.current?.querySelector<HTMLButtonElement>(".folder-search-match");
               if (first) {
@@ -133,6 +181,7 @@ export default function FolderSearch({ root, onClose, onOpen }: Props) {
                   <button className="folder-search-match" type="button" key={`${hit.line}:${hit.column}`}
                     title={hit.text} onClick={(e) => onOpen(path, {
                       line: hit.line, column: hit.column, length: hit.length, query, matchText: match,
+                      ...(regex ? { regex: true } : {}),
                     }, e.metaKey)}>
                     <span className="folder-search-before"><bdi>{before.slice(0, before.length - gap.length)}</bdi></span>
                     {gap && <span className="folder-search-gap">{gap}</span>}
