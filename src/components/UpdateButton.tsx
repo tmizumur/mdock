@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpCircle } from "lucide-react";
 import { cancelAppExit, prepareAppExit, relaunchAfterUpdate } from "../lib/api";
 import { renderMarkdown } from "../lib/markdown";
+import { loadRemoteImage, remoteImageButton } from "../lib/remoteImages";
 import { useSettings } from "../lib/settings";
 
 /** 設定画面の「今すぐ確認」から呼ぶ。新しい版があればその番号、なければ null */
@@ -35,6 +36,7 @@ export default function UpdateButton() {
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  const notes = useRef<HTMLDivElement>(null);
   const { settings } = useSettings();
 
   useEffect(() => {
@@ -76,6 +78,11 @@ export default function UpdateButton() {
   }, [open, progress]);
 
   const notesHtml = useMemo(() => (update?.body?.trim() ? renderMarkdown(linkPRs(update.body.trim())) : ""), [update?.body]);
+  useEffect(() => {
+    if (settings.remoteImages === "always") {
+      notes.current?.querySelectorAll<HTMLButtonElement>(remoteImageButton).forEach((button) => void loadRemoteImage(button, false));
+    }
+  }, [notesHtml, open, settings.remoteImages]);
 
   if (!update) return null;
 
@@ -130,10 +137,19 @@ export default function UpdateButton() {
           </div>
           {notesHtml ? (
             <div
+              key={settings.remoteImages}
+              ref={notes}
               className="update-notes markdown-body"
               dangerouslySetInnerHTML={{ __html: notesHtml }}
               onClick={(e) => {
-                const a = (e.target as HTMLElement).closest("a");
+                const target = e.target as HTMLElement;
+                const button = target.closest<HTMLButtonElement>(remoteImageButton);
+                if (button) {
+                  e.preventDefault();
+                  void loadRemoteImage(button, true);
+                  return;
+                }
+                const a = target.closest("a");
                 if (!a) return;
                 e.preventDefault();
                 const href = a.getAttribute("href");

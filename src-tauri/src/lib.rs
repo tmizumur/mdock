@@ -3,6 +3,7 @@ mod git;
 #[cfg(target_os = "macos")]
 mod macos_quit;
 mod read_versions;
+mod remote_images;
 mod search;
 mod session_files;
 mod text_file;
@@ -1263,6 +1264,8 @@ pub fn run() {
         .manage(FolderSearches::default())
         .manage(exit::ExitState::default())
         .manage(PendingOpen::default())
+        .manage(remote_images::RemoteImages::default())
+        .register_asynchronous_uri_scheme_protocol("mdock-image", remote_images::serve)
         .menu(build_menu)
         .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
         .setup(|app| {
@@ -1277,6 +1280,9 @@ pub fn run() {
                 webview
                     .state::<exit::ExitState>()
                     .page_started(webview.label());
+                webview
+                    .state::<remote_images::RemoteImages>()
+                    .remove_key(webview.label());
             }
         })
         .on_window_event(|window, event| {
@@ -1286,6 +1292,7 @@ pub fn run() {
             } else if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
                 let label = window.label().to_string();
+                app.state::<remote_images::RemoteImages>().remove_key(&label);
                 app.state::<WatchState>().0.lock().unwrap().remove(&label);
                 app.state::<Roots>().0.lock().unwrap().remove(&label);
                 if let Some(generation) = app
@@ -1319,6 +1326,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            remote_images::register_remote_image_key,
             read_tree,
             read_dirs,
             is_same_file,

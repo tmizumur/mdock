@@ -6,6 +6,7 @@ import {
   EDITOR_FONT_LABEL,
   FONT_MAX,
   FONT_MIN,
+  REMOTE_IMAGES_LABEL,
   WIDTH_LABEL,
   useSettings,
   type EditorFont,
@@ -159,6 +160,9 @@ export default function SettingsDialog({ onClose }: { onClose: () => void }) {
               </Row>
               <Row label="本文の幅" note="Markdown プレビューの横幅を調整します">
                 <Segmented<DocWidth> label="本文の幅" value={settings.width} labels={WIDTH_LABEL} onChange={(width) => update({ width })} />
+              </Row>
+              <Row label="ネット上の画像" note="画像を読み込むと、画像の配信元に接続します">
+                <Segmented label="ネット上の画像" value={settings.remoteImages} labels={REMOTE_IMAGES_LABEL} onChange={(remoteImages) => update({ remoteImages })} />
               </Row>
             </>
           )}
