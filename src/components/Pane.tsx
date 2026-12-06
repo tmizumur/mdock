@@ -8,6 +8,8 @@ import type { EditorHandle } from "./Editor";
 import type { OutlineState } from "./Outline";
 import { type FileError, norm } from "../lib/api";
 import { markdownHeadings } from "../lib/markdown";
+import { LONG_MARKDOWN_MIN, type MarkdownJob } from "../lib/markdownWorker";
+import { useMarkdownWorker } from "../hooks/useMarkdownWorker";
 import { type DiffSide, type DocTab, type PaneState, type TabScroll, type ViewMode, activeTab, isDirty, tabTitle } from "../lib/tabs";
 import { useDrag } from "../lib/dnd";
 import { editorTopLine, previewTopLine, scrollEditorToLine, scrollPreviewToLine } from "../lib/scrollSync";
@@ -77,10 +79,16 @@ export default function Pane(props: Props) {
   /** 「並べて」で最後に触った側（⌘F をどちらの検索にするか） */
   const splitSide = useRef<"editor" | "preview">("editor");
   const [reported, setReported] = useState<{ tabId: string; mode: ViewMode; outline: OutlineState }>();
-  const tabId = doc?.readError ? undefined : doc?.id;
+  const tabId = doc?.readError || doc?.restore ? undefined : doc?.id;
   const mode = doc?.mode;
-  const editSource = mode === "edit" && !doc?.readError ? doc?.content : undefined;
-  const editHeadings = useMemo(() => editSource === undefined ? undefined : markdownHeadings(editSource), [editSource]);
+  const editSource = mode === "edit" && tabId ? doc?.content : undefined;
+  const outlineJob = useMemo<MarkdownJob | undefined>(() => editSource !== undefined && editSource.length >= LONG_MARKDOWN_MIN
+    ? { kind: "headings", source: editSource } : undefined, [editSource]);
+  const { enabled: offloaded, completed } = useMarkdownWorker(outlineJob, tabId);
+  const editHeadings = useMemo(() => {
+    if (offloaded) return completed?.result.kind === "headings" ? completed.result.headings : undefined;
+    return editSource === undefined ? undefined : markdownHeadings(editSource);
+  }, [completed, editSource, offloaded]);
   const onOutline = useCallback((outline: OutlineState) => {
     if (tabId && mode) setReported({ tabId, mode, outline });
   }, [tabId, mode]);
@@ -125,7 +133,7 @@ export default function Pane(props: Props) {
         onClose={props.onCloseTab}
         onPin={props.onPinTab}
         onContextMenu={props.onTabMenu}
-        actions={doc && !doc.readError && (
+        actions={doc && !doc.restore && !doc.readError && (
           <div className="segmented pane-modes" role="group" aria-label="表示モード">
             {MODES.map(([m, label, Icon]) => (
               <button key={m} className={doc.mode === m ? "on" : ""} aria-pressed={doc.mode === m} aria-label={label} title={label} onClick={() => doc.mode !== m && onMode(m)}>
@@ -152,7 +160,7 @@ export default function Pane(props: Props) {
               </span>
             ))}
           </nav>
-          {doc && !doc.readError && (
+          {doc && !doc.restore && !doc.readError && (
             <span className="pane-actions">
               {doc.mode !== "view" && (
                 <button className="btn" disabled={!dirty} onClick={onSave} title="保存 (⌘S)">保存</button>
@@ -194,6 +202,8 @@ export default function Pane(props: Props) {
           左のツリーからファイルを選ぶか、ここにドラッグしてください
           <small>⌘+クリックで隣のペイン、⌥+クリックで新しいタブに開けます。タブやファイルをペインの端にドラッグすると画面を分割できます</small>
         </div>
+      ) : tab.restore ? (
+        <div className="placeholder" role="status">読み込み中…</div>
       ) : tab.kind === "doc" && tab.readError ? (
         <div className="placeholder">
           <div role="status">開けませんでした</div>
@@ -413,6 +423,9 @@ function SplitEditor({
           setFind={setFind}
           onOutline={onOutline}
           onOpenLink={onOpenLink}
+          onRendered={() => {
+            if (lock.current?.by !== "preview") schedule("editor");
+          }}
           scrollerRef={preview}
           eager
         />

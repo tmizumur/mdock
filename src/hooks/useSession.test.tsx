@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import type { Channel } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -11,6 +12,7 @@ import { useUnsavedDialog } from "../components/Dialogs";
 import UpdateButton from "../components/UpdateButton";
 import type { ExitEvent, ExitRequest } from "../lib/api";
 import { activeTab, receiveDocText, type Session } from "../lib/tabs";
+import { useLiveReload } from "./useLiveReload";
 import { usePersist, useRestoreSession } from "./useSession";
 import { useWorkspace } from "./useWorkspace";
 
@@ -18,7 +20,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn() }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 
 const openFolder = vi.fn();
-const folder = { openFolder, root: null, rootRef: { current: null } };
+const folder = { openFolder, root: null, rootRef: { current: null }, treeRef: { current: [] }, folderLoadRef: { current: null }, setTree: vi.fn() };
 const download = vi.fn(async () => {});
 const install = vi.fn(async () => {});
 const relaunch = vi.fn();
@@ -27,14 +29,17 @@ const quit = vi.fn();
 const registerListener = vi.fn();
 const answerExit = vi.fn();
 const cancelExit = vi.fn();
+const readDocument = vi.fn<(path: string) => Promise<void> | undefined>();
 const writeDocument = vi.fn();
 const writeSession = vi.fn();
+const writeScrolls = vi.fn();
 const commitSessions = vi.fn();
 const windows = new Map<HTMLElement, Root>();
 
 const channels = new Map<string, Channel<ExitEvent>>();
 const saved = new Map<string, string>();
 const staged = new Map<string, string>();
+const savedScrolls = new Map<string, string>();
 let currentWindow: string;
 let requestId: number;
 let onReply: (approved: boolean) => void;
@@ -76,13 +81,20 @@ function Harness({ updater }: { updater: boolean }) {
   const { ask, dialog } = useUnsavedDialog();
   const workspace = useWorkspace(ask, setError);
   const session = useRestoreSession(folder, workspace);
-  const { exiting } = usePersist(session, folder, workspace, setError);
+  useLiveReload(session.ready, folder, workspace);
+  const { exiting, scheduleScrollPersist } = usePersist(session, folder, workspace, setError);
   const tab = activeTab(workspace.ws.panes.p0);
   return (
     <>
       <main inert={exiting}>
         {updater && <UpdateButton />}
         <output>{tab?.kind === "doc" ? tab.content : ""}</output>
+        <span data-position>{tab && JSON.stringify(workspace.scrolls.current.get(tab.id))}</span>
+        <button onClick={() => {
+          if (!tab) return;
+          workspace.scrolls.current.set(tab.id, tab.kind === "doc" ? 240 : { top: 240, rowKey: "left:10", offset: 12 });
+          scheduleScrollPersist();
+        }}>スクロール</button>
         <button onClick={() => workspace.updateActiveTab("p0", (t) => t.kind === "doc" ? { ...t, content: "最後の自動保存以降の下書き" } : t)}>編集</button>
         <button onClick={() => workspace.updateActiveTab("p0", (t) => t.kind === "doc" ? { ...t, bom: true, savedBom: false } : t)}>BOM を編集</button>
         <button onClick={() => workspace.updateActiveTab("p0", (t) => t.kind === "doc" ? receiveDocText(t, {
@@ -145,8 +157,18 @@ beforeEach(() => {
         break;
       case "load_session":
         return saved.get(currentWindow) ?? null;
-      case "read_text":
-        return { text: "保存済み", encoding: "UTF-8", bom: false, lossy: false, diskStamp: { mtime: 1, size: 12 } };
+      case "load_session_scrolls":
+        return savedScrolls.get(currentWindow) ?? null;
+      case "save_session_scrolls": {
+        const { json } = args as { json: string };
+        writeScrolls(currentWindow, json);
+        savedScrolls.set(currentWindow, json);
+        break;
+      }
+      case "read_text": {
+        const info = { text: "保存済み", encoding: "UTF-8", bom: false, lossy: false, diskStamp: { mtime: 1, size: 12 } };
+        return readDocument((args as { path: string }).path)?.then(() => info) ?? info;
+      }
       case "write_text":
         return writeDocument(args);
       case "save_session": {
@@ -192,11 +214,88 @@ afterEach(async () => {
   channels.clear();
   saved.clear();
   staged.clear();
+  savedScrolls.clear();
   clearMocks();
   Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
   Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it.each(["doc", "diff"] as const)("%s のスクロールだけでは下書きのファイルを書き直さず、次回も位置を復元する", async (kind) => {
+  sessionFor("main", "保存しておく下書き");
+  const s = JSON.parse(saved.get("main")!) as Session;
+  s.panes.p0.tabs.push({ kind: "diff", left: "/left.md", right: "/right.md", scroll: 0 });
+  s.panes.p0.active = kind === "doc" ? 0 : 1;
+  saved.set("main", JSON.stringify(s));
+  const view = await mount("main");
+  await act(() => vi.advanceTimersByTimeAsync(40));
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  const before = saved.get("main");
+  const position = kind === "doc" ? 240 : { top: 240, rowKey: "left:10", offset: 12 };
+  const positions = kind === "doc" ? [position, 0] : [0, position];
+  expect(before).toContain("保存しておく下書き");
+  expect(writeSession).toHaveBeenCalledOnce();
+
+  await click(view, "スクロール");
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(writeSession).toHaveBeenCalledOnce();
+  expect(saved.get("main")).toBe(before);
+  expect(writeScrolls).toHaveBeenCalledOnce();
+  expect(JSON.parse(savedScrolls.get("main")!)).toEqual({ key: JSON.parse(before!).scrollKey, panes: { p0: positions } });
+  await unmount(view);
+  const restored = await mount("main");
+  expect(restored.querySelector("[data-position]")?.textContent).toBe(JSON.stringify(position));
+});
+
+it("タブ構成が違うときは以前の位置を流用せず、終了時には最新の位置を含める", async () => {
+  sessionFor("main");
+  const s = JSON.parse(saved.get("main")!) as Session;
+  s.scrollKey = "new-order";
+  s.panes.p0.tabs[0].scroll = 30;
+  saved.set("main", JSON.stringify(s));
+  savedScrolls.set("main", JSON.stringify({ key: "old-order", panes: { p0: [900] } }));
+  const view = await mount("main");
+  expect(view.querySelector("[data-position]")?.textContent).toBe("30");
+  await click(view, "スクロール");
+  let result!: Promise<boolean>;
+  await act(async () => { result = request("quit", "main"); });
+
+  expect(await result).toBe(true);
+  expect(JSON.parse(staged.get("main")!).panes.p0.tabs[0].scroll).toBe(240);
+  expect(JSON.parse(staged.get("main")!)).not.toHaveProperty("scrollKey");
+  expect(writeScrolls).not.toHaveBeenCalled();
+});
+
+it("初回の作業状態の保存が失敗しても、以前のキーでスクロール位置を保存できる", async () => {
+  sessionFor("main", "保存しておく下書き");
+  const s = JSON.parse(saved.get("main")!) as Session;
+  s.scrollKey = "previous";
+  const original = JSON.stringify({ ...s, panes: { p0: { active: 1, tabs: [null, ...s.panes.p0.tabs] } } });
+  saved.set("main", original);
+  savedScrolls.set("main", JSON.stringify({ key: s.scrollKey, panes: { p0: [null, 75] } }));
+  writeSession.mockImplementationOnce(() => { throw new Error("書き込み権限がありません"); });
+  const view = await mount("main");
+  expect(view.querySelector("[data-position]")?.textContent).toBe("75");
+
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(view.querySelector("[role=status]")?.textContent).toContain("作業状態を保存できませんでした");
+  await click(view, "スクロール");
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(writeSession).toHaveBeenCalledOnce();
+  expect(saved.get("main")).toBe(original);
+  expect(JSON.parse(savedScrolls.get("main")!)).toEqual({ key: s.scrollKey, panes: { p0: [null, 240] } });
+
+  await unmount(view);
+  const restored = await mount("main");
+  expect(restored.querySelector("[data-position]")?.textContent).toBe("240");
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  const savedKey = (JSON.parse(saved.get("main")!) as Session).scrollKey;
+  expect(savedKey).toBeTruthy();
+  expect(savedKey).not.toBe(s.scrollKey);
+  await click(restored, "スクロール");
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(JSON.parse(savedScrolls.get("main")!)).toEqual({ key: savedKey, panes: { p0: [240] } });
 });
 
 describe("ウインドウを閉じる・終了する・更新して再起動する", () => {
@@ -214,6 +313,35 @@ describe("ウインドウを閉じる・終了する・更新して再起動す�
     expect(view.querySelector("output")?.textContent).toBe("編集中の下書き");
     expect(view.querySelector("[role=status]")?.textContent).toContain("保存できませんでした");
     expect(view.querySelector("main")?.hasAttribute("inert")).toBe(false);
+  });
+
+  it("復元待ちの下書きに通知が続いても保存して終了できる", async () => {
+    sessionFor("main");
+    const s = JSON.parse(saved.get("main")!) as Session;
+    const path = "/pending.md";
+    s.panes.p0.tabs.push({ path, scroll: 0, mode: "edit", draft: "裏の下書き", draftBase: "保存済み" });
+    saved.set("main", JSON.stringify(s));
+    let finishRead!: () => void;
+    readDocument.mockImplementation((p) => p === path ? new Promise((resolve) => { finishRead = resolve; }) : undefined);
+    writeDocument.mockReturnValue({ mtime: 2, size: 12 });
+    const view = await mount("main");
+    let result!: Promise<boolean>;
+    await act(async () => { result = request("quit", "main"); });
+    await click(view, "保存");
+    expect(readDocument).toHaveBeenCalledWith(path);
+
+    const notify = () => act(() => emit("fs-change", { paths: [path], rescan: false }));
+    await notify();
+    await act(async () => finishRead());
+    expect(writeDocument).not.toHaveBeenCalled();
+    await notify();
+    await act(async () => finishRead());
+    expect(writeDocument).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path, content: "裏の下書き" }));
+    expect(readDocument.mock.calls.filter(([p]) => p === path)).toHaveLength(3);
+    expect(answerExit).toHaveBeenCalledWith(requestId, true);
+    expect(await result).toBe(true);
+    expect(staged.get("main")).not.toContain('"draft"');
+    await act(async () => finishRead());
   });
 
   it("2枚目で終了を取り消すと、確認中に再読み込みした1枚目にも下書きが復元される", async () => {

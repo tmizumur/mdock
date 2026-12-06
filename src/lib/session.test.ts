@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type TextInfo, readTextResult } from "./api";
-import { restorePane, saveTabState } from "./session";
+import { invalidateRestoringTab, loadRestoredTab, restorePane, saveTabState } from "./session";
 import { type DocTab, type SavedTab, type TabScroll, isDirty, isPreview, migrateSession, receiveDocText } from "./tabs";
+import type { Workspace } from "./workspace";
 
 vi.mock("./api", () => ({ readTextResult: vi.fn() }));
 
@@ -117,4 +118,31 @@ describe("下書きの復元", () => {
     const doc = await restoreDoc({ ...savedTab, draft: "編集中", draftBase: "保存済み" });
     expect(doc).toMatchObject({ content: "編集中", saved: "保存済み", external: info });
   });
+});
+
+it("復元待ちの下書きと差分の位置を保存でき、読み込みの途中で届いた変更も取り込む", async () => {
+  vi.mocked(readTextResult).mockReset().mockResolvedValue({ info: textInfo("表示中") });
+  const background = { ...savedTab, path: "/draft.md", draft: "編集内容", draftBase: "元の本文", scroll: 55 };
+  const diff = { kind: "diff", left: "/before.md", right: "/after.md", scroll: 30, scrollAnchor: { rowKey: "right:5", offset: 3 } } as const;
+  const scrolls = new Map<string, TabScroll>();
+  const pane = await restorePane({ tabs: [background, savedTab, diff], active: 1 }, scrolls);
+  const [draft, active, comparison] = pane.tabs;
+  expect(vi.mocked(readTextResult).mock.calls.map(([path]) => path)).toEqual([savedTab.path]);
+  expect(active).toMatchObject({ content: "表示中" });
+  expect(isDirty(draft)).toBe(true);
+  expect(saveTabState(draft, scrolls.get(draft.id)!)).toMatchObject(background);
+  expect(saveTabState(comparison, scrolls.get(comparison.id)!)).toMatchObject(diff);
+
+  let finish!: (result: { info: TextInfo }) => void;
+  vi.mocked(readTextResult).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  vi.mocked(readTextResult).mockResolvedValue({ info: textInfo("変更後") });
+  let w: Workspace = { panes: { p0: pane }, layout: { type: "pane", id: "p0" } };
+  const apply = (update: (workspace: Workspace) => Workspace) => { w = update(w); };
+  const first = loadRestoredTab(draft, apply);
+  const second = loadRestoredTab(draft, apply);
+  invalidateRestoringTab(draft);
+  finish({ info: textInfo("元の本文") });
+  await Promise.all([first, second]);
+  expect(vi.mocked(readTextResult).mock.calls.map(([path]) => path)).toEqual([savedTab.path, background.path, background.path]);
+  expect(w.panes.p0.tabs[0]).toMatchObject({ content: background.draft, external: textInfo("変更後"), restore: undefined });
 });

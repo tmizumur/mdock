@@ -8,11 +8,15 @@ import {
   isRelative,
   loadMath,
   localSrc,
+  markdownHtml,
   mathReady,
   markdownChunks,
   RENDER_ALL,
   renderMermaidBlock,
+  restoreRenderedBlock,
 } from "../lib/markdown";
+import { LONG_MARKDOWN_MIN, type MarkdownJob } from "../lib/markdownWorker";
+import { useMarkdownWorker } from "../hooks/useMarkdownWorker";
 import { confirmOpenUrl, copyText, safeDecode, statPaths } from "../lib/api";
 import { clearFindHighlights, findRanges, setFindHighlights } from "../lib/find";
 import { handledSearchLocations, previewMatchIndex, previewSearchBlock, SEARCH_HIGHLIGHT_MS, sourceMatch } from "../lib/folderSearch";
@@ -55,8 +59,6 @@ type Props = {
   onLiveScroll?: (top: number) => void;
 };
 
-/** これより長い文書は、見える先頭から少しずつ描く（固まらないように） */
-const PROGRESSIVE_MIN = 100_000;
 /** 1回にまとめて描く時間の目安（ms）。これを超えたら次のフレームへ */
 const SLICE_MS = 12;
 const LAYOUT_SETTLE_MS = 500;
@@ -193,15 +195,25 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
   // 描き直した回数（DOM が変わったら検索や見出し位置を計算し直す）
   const [domVersion, setDomVersion] = useState(0);
 
-  const needMath = useMemo(() => !mathOn && hasMath(source), [mathOn, source]);
+  const job = useMemo<MarkdownJob | undefined>(() => source.length >= LONG_MARKDOWN_MIN
+    ? { kind: "preview", source, path } : undefined, [path, source]);
+  const { enabled: offloaded, completed } = useMarkdownWorker(job, path, source === content ? liveUpdate?.highlights : undefined);
+  const needMath = useMemo(() => !offloaded && !mathOn && hasMath(source), [offloaded, mathOn, source]);
   useEffect(() => {
     if (needMath) loadMath().then(() => setMathOn(true), (e) => console.warn("katex", e));
   }, [needMath]);
 
   // 最上位のブロックの区切りで小分けにした HTML。長い文書は先頭から少しずつ DOM に入れ、
   // 描き直すときは前と同じ塊はそのまま残す（末尾への追記なら、変わった末尾の塊だけ入れ替わる）
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const chunks = useMemo(() => markdownChunks(source, path), [source, path, mathOn]);
+  const syncChunks = useMemo(() => offloaded ? undefined : markdownChunks(source, path),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [offloaded, source, path, mathOn]);
+  const workerChunks = useMemo(() => completed?.result.kind === "preview" ? completed.result.chunks.map(({ key, parts }) =>
+    ({ key, html: () => markdownHtml(parts) })) : undefined, [completed]);
+  const chunks = offloaded ? workerChunks : syncChunks;
+  const parsedSource = offloaded ? completed?.source : source;
+  const parsedHighlights = parsedSource === content ? liveUpdate?.highlights : completed?.snapshot;
+  const parsing = offloaded && parsedSource !== source;
   /** 全部の塊を DOM に入れ終えるたびに増える（見出しへの移動などはこれを待つ） */
   const [rendered, setRendered] = useState(0);
   const dom = useRef<{
@@ -211,12 +223,12 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     finishAll: () => void;
     source?: string;
     path?: string;
-    update?: PreviewUpdate;
     position?: ReadingPosition;
   }>({
     els: [], keys: [], complete: true, finishAll: () => {},
   });
   const eagerOnMountRef = useRef(eagerOnMount);
+  const finishWhenParsed = useRef(false);
   const onRenderedRef = useRef(onRendered);
   onRenderedRef.current = onRendered;
   const onLiveScrollRef = useRef(onLiveScroll);
@@ -302,6 +314,9 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
 
   /** DOM に入れた塊の後始末（画像のパス、拡大表示、コード・図の遅延描画） */
   const setupChunk = (el: HTMLElement) => {
+    el.querySelectorAll<HTMLElement>("pre[data-lang]:not([data-hl]), .mermaid-block:not([data-processed])").forEach((block) => {
+      if (!restoreRenderedBlock(block)) io.current?.observe(block);
+    });
     prepareLightboxTriggers(el);
     for (const img of el.querySelectorAll<HTMLImageElement>("img")) {
       const src = img.getAttribute("src") ?? "";
@@ -314,36 +329,34 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       const version = versionForImage(pathKey(safeDecode(asset[1])));
       if (version) img.src = `${asset[0]}?v=${version}`;
     }
-    el.querySelectorAll("pre[data-lang]:not([data-hl]), .mermaid-block:not([data-processed])").forEach((x) => io.current?.observe(x));
   };
 
   useLayoutEffect(() => {
     const root = ref.current;
-    if (!root) return;
+    if (!root || !chunks || parsedSource === undefined) return;
     const state = dom.current;
     const sc = scroller.current;
     if (state.position?.until !== undefined && sc && (Date.now() > state.position.until ||
       (state.position.top !== undefined && Math.abs(sc.scrollTop - state.position.top) > 1))) {
       state.position = undefined;
     }
-    if (state.source !== source || state.path !== path) {
+    if (state.source !== parsedSource || state.path !== path) {
       const last = !state.complete ? state.position : undefined;
       state.position = undefined;
-      if (sc && state.source !== undefined && state.path === path && liveUpdate && state.update !== liveUpdate) {
+      if (sc && state.source !== undefined && state.path === path && liveUpdate) {
         const atBottom = state.complete && followTail && sc.scrollTop > 0 && sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 8;
         if (last?.anchor === null || atBottom) state.position = { anchor: null };
         else {
           const at = last?.anchor ?? capturePreviewAnchor(root, sc);
           if (at) {
-            const changes = previewLineChanges(state.source, source);
+            const changes = previewLineChanges(state.source, parsedSource);
             state.position = { anchor: { ...at, line: lineAfterChanges(at.line, changes) } };
           }
         }
       }
     }
-    state.source = source;
+    state.source = parsedSource;
     state.path = path;
-    state.update = liveUpdate;
     // 前と同じ塊はそのまま。最初に違う塊から後ろを入れ替える
     let from = 0;
     while (from < state.keys.length && from < chunks.length && state.keys[from] === chunks[from].key) from++;
@@ -354,10 +367,10 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       const el = document.createElement("div");
       el.className = "md-chunk";
       el.innerHTML = chunks[next].html();
+      setupChunk(el);
       root.appendChild(el);
       state.els.push(el);
       state.keys.push(chunks[next].key);
-      setupChunk(el);
       next++;
     };
     let timer: number | undefined;
@@ -380,7 +393,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       while (next < chunks.length) insert();
       finish();
     };
-    if (source.length < PROGRESSIVE_MIN || eager || eagerOnMountRef.current) {
+    if (parsedSource.length < LONG_MARKDOWN_MIN || eager || eagerOnMountRef.current || finishWhenParsed.current) {
       state.finishAll();
     } else {
       // まず見える分（時間の目安まで）を描き、残りは画面を止めないよう少しずつ
@@ -401,15 +414,16 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       onRenderedRef.current?.();
     }
     eagerOnMountRef.current = false;
+    if (!parsing) finishWhenParsed.current = false;
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chunks, eager]);
 
   useLayoutEffect(() => {
     const root = ref.current;
-    if (!root || !liveUpdate || source !== content) return;
+    if (!root || !parsedHighlights?.length) return;
     const now = Date.now();
-    const highlights = liveUpdate.highlights.filter((range) => range.expiresAt > now);
+    const highlights = parsedHighlights.filter((range) => range.expiresAt > now);
     if (!highlights.length) return;
     const blocks = changedPreviewBlocks(root, highlights, dom.current.complete);
     for (const block of blocks.keys()) block.classList.add("live-change");
@@ -433,7 +447,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       window.clearTimeout(timer);
       for (const block of blocks.keys()) block.classList.remove("live-change");
     };
-  }, [content, source, chunks, liveUpdate, rendered]);
+  }, [chunks, parsedHighlights, rendered]);
 
   /** まだ入れていない塊があれば、すぐに全部入れる */
   const renderAll = useCallback(() => {
@@ -443,7 +457,10 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
   useLayoutEffect(() => {
     const onRenderAll = (event: Event) => {
       const paneId = (event as CustomEvent<string | null>).detail;
-      if (paneId == null || ref.current?.closest(".pane")?.getAttribute("data-pane") === paneId) renderAll();
+      if (paneId == null || ref.current?.closest(".pane")?.getAttribute("data-pane") === paneId) {
+        if (ref.current?.dataset.parsing) finishWhenParsed.current = true;
+        renderAll();
+      }
     };
     window.addEventListener(RENDER_ALL, onRenderAll);
     return () => window.removeEventListener(RENDER_ALL, onRenderAll);
@@ -463,7 +480,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
 
   // フォルダ検索で開いた行へ移動し、一致箇所を一時的に強調する。
   useEffect(() => {
-    if (!line || source !== content || handledSearchLocations.has(line)) return;
+    if (!line || parsedSource !== content || handledSearchLocations.has(line)) return;
     let clear: (() => void) | undefined;
     let timer: number | undefined;
     const frame = requestAnimationFrame(() => {
@@ -472,7 +489,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       const target = previewSearchBlock(ref.current, line.line);
       if (!target) return;
       const { block, blockLine } = target;
-      const lines = source.split(/\r\n?|\n/);
+      const lines = parsedSource.split(/\r\n?|\n/);
       const text = lines[line.line];
       if (text === undefined || (line.length ? !sourceMatch(text, line) : line.column > text.length)) return;
       handledSearchLocations.add(line);
@@ -510,7 +527,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       window.clearTimeout(timer);
       clear?.();
     };
-  }, [id, line, content, source, scroller, onAnchorScrolled, renderAll]);
+  }, [id, line, content, parsedSource, scroller, onAnchorScrolled, renderAll]);
 
   // ファイル内検索
   const query = find?.query ?? "";
@@ -623,6 +640,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     <>
       <article
         className={`markdown-body width-${settings.width} ${settings.wrap ? "wrap-code" : ""}`}
+        data-parsing={parsing ? "1" : undefined}
         ref={ref}
         onClick={onClick}
         onKeyDown={(e) => {

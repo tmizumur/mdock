@@ -34,6 +34,8 @@ export type DocTab = {
   lossy?: boolean;
   force?: boolean;
   readError?: FileError;
+  /** セッションから復元し、ディスクの本文を読むまで保持する。 */
+  restore?: Exclude<SavedTab, { kind: "diff" }>;
   /** 開いたら移動したい見出し（別ファイルの #見出し へのリンクから開いたとき） */
   anchor?: { id: string; nonce: number };
   line?: SearchLocation;
@@ -70,6 +72,7 @@ export type DiffTab = {
   comparison?: Comparison;
   expanded?: number[];
   reads?: Partial<Record<DiffSide, DiffRead>>;
+  restore?: Extract<SavedTab, { kind: "diff" }>;
 };
 
 export type Tab = DocTab | DiffTab;
@@ -146,7 +149,8 @@ export const newId = () => `t${Date.now().toString(36)}${(seq++).toString(36)}`;
 export const emptyPane = (): PaneState => ({ tabs: [], active: 0 });
 export const activeTab = (p: PaneState): Tab | undefined => p.tabs[p.active];
 export const isDirty = (t: Tab | undefined): boolean => !!t && t.kind === "doc" &&
-  (t.content !== t.saved || (t.savedBom !== undefined && t.savedBom !== !!t.bom));
+  (t.content !== t.saved || (t.savedBom !== undefined && t.savedBom !== !!t.bom) ||
+    (typeof t.restore?.draft === "string" && typeof t.restore.draftBase !== "string"));
 export const isPreview = (t: Tab): boolean => t.kind === "doc" && t.preview === true;
 export const pinTab = <T extends Tab>(t: T): T => isPreview(t) ? { ...t, preview: undefined } : t;
 export const settlePreview = (t: Tab): Tab => t.kind === "doc" && (t.mode !== "view" || isDirty(t)) ? pinTab(t) : t;
@@ -237,6 +241,8 @@ export type Session = {
   /** 分割ツリー（比率を含む） */
   layout: LayoutNode;
   activePane: string;
+  /** 同じタブ構成に対して保存されたスクロール位置を識別する。 */
+  scrollKey?: string;
   /** サイドバーとペイン全体の幅（react-resizable-panels の Layout） */
   sidebar?: Record<string, number>;
   /** サイドバーの高さに対するアウトラインの割合（%） */
@@ -318,6 +324,7 @@ export function migrateSession(s: any): Session | null {
       panes,
       layout,
       activePane: ids.includes(s.activePane) ? s.activePane : ids[0],
+      ...(typeof s.scrollKey === "string" && s.scrollKey ? { scrollKey: s.scrollKey } : {}),
       ...(s.sidebar && typeof s.sidebar === "object" ? { sidebar: s.sidebar } : {}),
       ...(typeof s.outlineHeight === "number" && s.outlineHeight > 0 && s.outlineHeight < 100 ? { outlineHeight: s.outlineHeight } : {}),
     };

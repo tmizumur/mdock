@@ -5,7 +5,7 @@ import { sameEntries, spliceTree } from "../lib/liveReload";
 import { allTabs } from "../lib/workspace";
 import { type useWorkspace } from "./useWorkspace";
 
-type FolderLoad = { request: number; pending?: Promise<void>; expanding: Set<string> };
+type FolderLoad = { request: number; pending?: Promise<void>; expanding: Map<string, Promise<void>> };
 
 export function useFolder(
   { clearTabs, confirmDirty, wsRef }: Pick<ReturnType<typeof useWorkspace>, "clearTabs" | "confirmDirty" | "wsRef">,
@@ -34,7 +34,7 @@ export function useFolder(
       if (request !== openRequest.current) return;
       if (replaceTabs) clearTabs();
 
-      const load: FolderLoad = { request, expanding: new Set() };
+      const load: FolderLoad = { request, expanding: new Map() };
       folderLoadRef.current = load;
       rootRef.current = dir;
       setRootState(dir);
@@ -65,15 +65,20 @@ export function useFolder(
     const load = folderLoadRef.current;
     const root = rootRef.current;
     if (!load || !root || load.expanding.has(dir)) return;
-    load.expanding.add(dir);
+    const pending = (async () => {
+      try {
+        const [children] = await readDirs([dir], root, 2);
+        if (folderLoadRef.current !== load || !children) return;
+        const tree = treeRef.current;
+        const next = spliceTree(tree, dir, children, true);
+        if (next && next !== tree) setTree(next);
+      } catch (e) {
+        if (folderLoadRef.current === load) setError(`フォルダを読み込めませんでした: ${e}`);
+      }
+    })();
+    load.expanding.set(dir, pending);
     try {
-      const [children] = await readDirs([dir], root, 2);
-      if (folderLoadRef.current !== load || !children) return;
-      const tree = treeRef.current;
-      const next = spliceTree(tree, dir, children, true);
-      if (next && next !== tree) setTree(next);
-    } catch (e) {
-      if (folderLoadRef.current === load) setError(`フォルダを読み込めませんでした: ${e}`);
+      await pending;
     } finally {
       load.expanding.delete(dir);
     }

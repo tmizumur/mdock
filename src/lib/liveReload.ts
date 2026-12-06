@@ -56,34 +56,39 @@ export function irrelevantForTree(root: string, path: string): boolean {
 
 type TreeIndex = { get(path: string): Entry | undefined };
 
-export function indexTree(tree: Entry[]): TreeIndex {
+const directoryIndexes = new WeakMap<Entry[], { exact: Map<string, Entry>; folded: Map<string, Entry | null> }>();
+
+function indexDirectory(entries: Entry[]) {
+  const cached = directoryIndexes.get(entries);
+  if (cached) return cached;
   const exact = new Map<string, Entry>();
   const folded = new Map<string, Entry | null>();
-  const walk = (es: Entry[]) => {
-    for (const e of es) {
-      const key = treePath(e.path);
-      const parent = parentOf(key);
-      const siblingKey = parent + key.slice(parent.length).toLowerCase();
-      exact.set(key, e);
-      folded.set(siblingKey, folded.has(siblingKey) ? null : e);
-      if (e.is_dir) walk(e.children);
-    }
-  };
-  walk(tree);
+  for (const e of entries) {
+    const path = treePath(e.path);
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    const key = name.toLowerCase();
+    exact.set(name, e);
+    folded.set(key, folded.has(key) ? null : e);
+  }
+  const index = { exact, folded };
+  directoryIndexes.set(entries, index);
+  return index;
+}
+
+export function indexTree(tree: Entry[]): TreeIndex {
   const root = tree.length ? parentOf(treePath(tree[0].path)) : "";
-  const rootDepth = root.split("/").length;
   return {
     get(path) {
       const key = treePath(path);
-      const entry = exact.get(key);
-      if (entry || !pathKey(key).startsWith(pathKey(root) + "/")) return entry;
+      if (!pathKey(key).startsWith(pathKey(root) + "/")) return undefined;
       // 先に親フォルダの表記を解決し、別の枝の同名ファイルを拾わない。
-      let parent = root;
+      let entries = tree;
       let match: Entry | undefined;
-      for (const name of key.split("/").slice(rootDepth)) {
-        match = exact.get(`${parent}/${name}`) ?? folded.get(`${parent}/${name.toLowerCase()}`) ?? undefined;
+      for (const name of key.slice(root.length + 1).split("/")) {
+        const { exact, folded } = indexDirectory(entries);
+        match = exact.get(name) ?? folded.get(name.toLowerCase()) ?? undefined;
         if (!match) return undefined;
-        parent = treePath(match.path);
+        entries = match.children;
       }
       return match;
     },
@@ -95,7 +100,7 @@ export function isMoveMatch(previous: TreeIndex, path: string, saved: string, te
   return !previous.get(path) && saved.trim() !== "" && text === saved;
 }
 
-/** 一度に部分的に読み直すフォルダの上限。これより多ければ全体を読み直す */
+/** 一度にサブツリーを読み直すフォルダの上限。これより多ければ全体を読み直す */
 const MAX_DIRS = 30;
 
 /**
@@ -103,6 +108,7 @@ const MAX_DIRS = 30;
  * - ツリーにあるファイルが今もファイルとしてある（中身が変わっただけ）→ 何もしない
  * - 新しくできた・消えた・種類が変わった → それを含むフォルダ（ツリーにある一番近いもの）を読み直す
  * - ツリーにあるフォルダ自体のパスで届いた → そのフォルダを読み直す
+ * - ルート直下の項目が変わった → ルートの 1 階層だけ読み直す
  */
 export function dirsToReread(
   root: string,
@@ -112,6 +118,7 @@ export function dirsToReread(
 ): string[] | "all" {
   const rootKey = pathKey(root);
   const dirs = new Map<string, string>();
+  let rereadRoot = false;
   /** p を含むフォルダのうち、ツリーにある一番近いもの */
   const nearestDir = (p: string) => {
     for (let d = parentOf(treePath(p)); pathKey(d).length > rootKey.length; d = parentOf(d)) {
@@ -129,7 +136,10 @@ export function dirsToReread(
       continue;
     }
     const d = nearestDir(c);
-    if (!d) return "all";
+    if (!d) {
+      rereadRoot = true;
+      continue;
+    }
     if (d.loaded === false) continue;
     dirs.set(treePath(d.path), d.path);
   }
@@ -138,7 +148,17 @@ export function dirsToReread(
   const keep: string[] = [];
   for (const k of keys) if (!keep.some((a) => k.startsWith(a + "/"))) keep.push(k);
   if (keep.length > MAX_DIRS) return "all";
-  return keep.map((k) => dirs.get(k)!);
+  return [...(rereadRoot ? [root] : []), ...keep.map((k) => dirs.get(k)!)];
+}
+
+/** ルートの一覧だけ差し替え、引き続き存在する項目は読み込み済みの子ごと残す。 */
+export function mergeRootEntries(tree: Entry[], entries: Entry[]): Entry[] {
+  const previous = new Map(tree.map((entry) => [entry.path, entry]));
+  const next = entries.map((entry) => {
+    const old = previous.get(entry.path);
+    return old?.is_dir === entry.is_dir && old.name === entry.name ? old : entry;
+  });
+  return next.length === tree.length && next.every((entry, i) => entry === tree[i]) ? tree : next;
 }
 
 /** 構造が同じか（同じなら再描画しない） */
