@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type TextInfo, readTextResult } from "./api";
 import { restorePane, saveTabState } from "./session";
-import { type DocTab, type SavedTab, isDirty, isPreview, migrateSession, receiveDocText } from "./tabs";
+import { type DocTab, type SavedTab, type TabScroll, isDirty, isPreview, migrateSession, receiveDocText } from "./tabs";
 
 vi.mock("./api", () => ({ readTextResult: vi.fn() }));
 
@@ -37,15 +37,16 @@ describe("仮のタブの保存と復元", () => {
   });
 });
 
-it("保存した差分タブのスクロール位置と展開状態を復元先のタブに引き継ぐ", async () => {
+it.each<TabScroll>([456, { top: 456, rowKey: "left:15", offset: 25 }])("保存した差分タブのスクロール位置と展開状態を復元先のタブに引き継ぐ（%j）", async (position) => {
   vi.mocked(readTextResult).mockResolvedValue({ info: textInfo("本文") });
   const saved = saveTabState({
     id: "diff", kind: "diff", left: "/before.md", right: "/after.md", leftText: "変更前", rightText: "本文", expanded: [0, 23],
-  }, 456);
-  const scrolls = new Map<string, number>();
+  }, position);
+  expect(saved.scroll).toBe(456);
+  const scrolls = new Map<string, TabScroll>();
   const { tabs: [tab] } = await restorePane({ tabs: [JSON.parse(JSON.stringify(saved))], active: 0 }, scrolls);
   expect(tab).toMatchObject({ kind: "diff", expanded: [0, 23] });
-  expect(scrolls.get(tab.id)).toBe(456);
+  expect(scrolls.get(tab.id)).toEqual(position);
 });
 
 describe("下書きの復元", () => {

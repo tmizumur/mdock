@@ -9,7 +9,7 @@ import { type PresetLayout, type Side, PRESET_COUNT, leaves, newNodeId, setSizes
 import { locateSearchMatch, type SearchLocation } from "../lib/folderSearch";
 import { type NavLocation, type NavState, emptyNav, goBack, goForward, recordNav } from "../lib/navHistory";
 import { createOpenRequests } from "../lib/openRequests";
-import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, activeTab, COMPARE_EXTERNAL_AGAIN, emptyPane, externalComparisonChanged, isDirty, isPreview, markExternalUpdate, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
+import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, type TabScroll, activeTab, COMPARE_EXTERNAL_AGAIN, emptyPane, externalComparisonChanged, isDirty, isPreview, markExternalUpdate, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
 import { type Workspace, activeAfterRemove, allTabs, cloneTab, closeTabIn, dropIfEmpty, mapPanes, mapTabs, newPaneId, resetLayoutIn, toggleSplitIn } from "../lib/workspace";
 
 type TreeClick = { path: string; pin: boolean; tabId?: string };
@@ -23,8 +23,8 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
   const treeClick = useRef<TreeClick | null>(null);
   const lineNonce = useRef(0);
   const scrollNonce = useRef(0);
-  /** タブごとのスクロール位置（タブ ID → px） */
-  const scrolls = useRef(new Map<string, number>());
+  /** タブごとのスクロール位置（差分は行と行内の位置も保持する） */
+  const scrolls = useRef(new Map<string, TabScroll>());
   const previewScrolls = useRef(new Map<string, number>());
   const forgetScroll = (id: string) => {
     scrolls.current.delete(id);
@@ -88,8 +88,8 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     const p = wsRef.current.panes[paneId];
     const t = p && activeTab(p);
     if (t?.kind !== "doc") return;
-    const positions = t.mode === "split" ? previewScrolls : scrolls;
-    return { tabId: t.id, path: t.path, scroll: positions.current.get(t.id) ?? 0 };
+    const scroll = (t.mode === "split" ? previewScrolls : scrolls).current.get(t.id) ?? 0;
+    return { tabId: t.id, path: t.path, scroll: typeof scroll === "number" ? scroll : scroll.top };
   };
   /** ページ内の見出しへ移る前に、今の位置を履歴に残す */
   const recordJump = (paneId: string) => {

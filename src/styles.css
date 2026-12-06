@@ -532,7 +532,8 @@ button.outline-toggle:hover { color: var(--fg); }
 .split-preview:focus, .split-preview:focus-visible { outline: none; }
 
 /* 差分 */
-.diff { display: flex; flex-direction: column; height: 100%; font-size: 12.5px; }
+.pane:has(.diff) { container: diff-pane / size; }
+.diff { display: flex; flex-direction: column; height: 100%; font-size: 12.5px; container: diff / inline-size; }
 .diff-head {
   flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 12px; align-items: center;
   padding: 6px 12px; background: var(--bg-side); border-bottom: 1px solid var(--border);
@@ -543,21 +544,56 @@ button.outline-toggle:hover { color: var(--fg); }
 .diff-stat { color: var(--fg-muted); white-space: nowrap; }
 .diff-stat .add { color: var(--git-added); font-weight: 600; }
 .diff-stat .del { color: var(--danger); font-weight: 600; }
+.diff-nav {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 3px 8px; background: var(--bg-side); border-bottom: 1px solid var(--border);
+}
+.diff-nav .icon-btn { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px; font-size: inherit; }
+.diff-position { min-width: 3.5em; text-align: center; white-space: nowrap; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
 .diff-body { flex: 1; min-height: 0; overflow: auto; }
 .diff-status { padding: 12px; color: var(--fg-muted); }
 .diff-rows { position: relative; font-family: var(--font-mono); line-height: 1.55; }
 .diff-row, .diff-fold { position: absolute; top: 0; left: 0; width: 100%; }
-.diff-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px minmax(0, 1fr); }
-.diff-row > div { padding: 0 8px; }
+.diff-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.diff-row[data-current] { box-shadow: inset 2px 0 var(--accent); }
+.diff-line { display: grid; grid-template-columns: 44px minmax(0, 1fr); }
+.diff-line + .diff-line { border-left: 1px solid var(--border); }
+.diff-line > div { padding: 0 8px; }
 .diff-row .num { color: var(--fg-faint); text-align: right; user-select: none; padding-right: 6px; }
 .diff-row .code { white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-row .code + .num { border-left: 1px solid var(--border); }
 .diff-row .code.del { background: var(--diff-del); }
 .diff-row .code.add { background: var(--diff-add); }
-.diff-row .code.empty { background: repeating-linear-gradient(-45deg, transparent 0 4px, var(--bg-hover) 4px 6px); }
+.diff-line.empty .code { background: repeating-linear-gradient(-45deg, transparent 0 4px, var(--bg-hover) 4px 6px); }
+.diff-row mark { color: inherit; border-radius: 2px; }
+.diff-row .del mark { background: color-mix(in srgb, var(--danger) 34%, transparent); }
+.diff-row .add mark { background: color-mix(in srgb, var(--git-added) 34%, transparent); }
 .diff-fold { padding: 0 12px; border: 0; background: var(--bg-side); color: var(--fg-muted); font: inherit; text-align: left; cursor: pointer; }
 .diff-fold:hover { background: var(--bg-hover); color: var(--fg); }
 .diff-fold:focus-visible { outline-offset: -2px; }
+@container diff-pane (max-height: 150px) {
+  .pane-header { display: none; }
+  .diff {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas: "header navigation" "body body";
+  }
+  .diff-head { grid-area: header; grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr); gap: 4px; padding: 3px 8px; }
+  .diff-stat { overflow: hidden; text-overflow: ellipsis; }
+  .diff-nav { grid-area: navigation; padding: 1px 6px; gap: 3px; }
+  .diff-nav button span { display: none; }
+  .diff-body { grid-area: body; }
+}
+@container diff (max-width: 560px) {
+  .diff-row { grid-template-columns: minmax(0, 1fr); }
+  .diff-line { grid-template-columns: 56px minmax(0, 1fr); }
+  .diff-line + .diff-line { border-left: 0; }
+  .diff-line.empty, .diff-row[data-kind="same"] .diff-line.before { display: none; }
+  .diff-line .num::before { float: left; }
+  .diff-row:is([data-kind="change"], [data-kind="del"]) .before .num::before { content: "−"; color: var(--danger); }
+  .diff-row:is([data-kind="change"], [data-kind="add"]) .after .num::before { content: "+"; color: var(--git-added); }
+}
+@container diff (max-width: 280px) {
+  .diff-nav button span { display: none; }
+}
 
 /* 確認ダイアログ・右クリックメニュー */
 .dialog-surface {
