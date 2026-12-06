@@ -103,6 +103,32 @@ describe("フォルダツリーの読み込み", () => {
     expect(folder.tree).toEqual(next);
   });
 
+  it("新しい最上位フォルダの展開中に届いた追加通知を一覧の反映後に処理する", async () => {
+    const added: Entry = { name: "new", path: `${first}/new`, is_dir: true, children: [], loaded: false };
+    const newFile: Entry = { ...note, path: `${added.path}/${note.name}` };
+    const expansion = pendingTree();
+    vi.mocked(readTree).mockResolvedValue(full);
+    vi.mocked(statPaths).mockImplementation(async (paths) => paths.map((path) => ({ exists: true, is_dir: path === added.path, mtime: 1, size: 1 })));
+    vi.mocked(readDirs)
+      .mockResolvedValueOnce([[...full, added]])
+      .mockImplementationOnce(async () => [await expansion.promise])
+      .mockResolvedValueOnce([[newFile]]);
+
+    await act(() => folder.openFolder(first));
+    const onChange = vi.mocked(listen).mock.calls[0][1];
+    await act(() => onChange({ id: 1, event: "fs-change", payload: { paths: [added.path] } }));
+    expect(folder.tree[1]).toBe(added);
+    await act(async () => { void folder.loadDirectory(added.path); });
+    await act(() => onChange({ id: 2, event: "fs-change", payload: { paths: [newFile.path] } }));
+    expect(readDirs).toHaveBeenLastCalledWith([added.path], first, 2);
+    expect(readDirs).toHaveBeenCalledTimes(2);
+
+    await act(async () => expansion.resolve([]));
+    expect(readDirs).toHaveBeenLastCalledWith([added.path], first);
+    expect(folder.tree[1]).toMatchObject({ loaded: true, children: [newFile] });
+    expect(readTree).toHaveBeenCalledTimes(2);
+  });
+
   it("13階層目の a と A を別々に展開する", async () => {
     const ancestors = Array.from({ length: 12 }, (_, i) => `${first}/${Array(i + 1).fill("sub").join("/")}`);
     const parent = ancestors[11];

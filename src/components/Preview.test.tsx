@@ -5,6 +5,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FILES_CHANGED } from "../lib/liveReload";
+import { renderAllPending } from "../lib/markdown";
+import type { MarkdownRequest, MarkdownResponse, ParsedChunk } from "../lib/markdownWorker";
 import { CHANGE_HIGHLIGHT_MS } from "../lib/previewChanges";
 import { type DocTab, markExternalUpdate } from "../lib/tabs";
 import Preview from "./Preview";
@@ -153,6 +155,135 @@ describe("Markdown プレビュー", () => {
     expect(src("写真")).not.toBe(refreshed);
     expect(src("別の写真")).toMatch(/\?v=\d+$/);
     expect(src("別の写真")).not.toBe(other);
+  });
+
+  describe("長文の Worker 解析", () => {
+    const workers: TestWorker[] = [];
+    class TestWorker {
+      onmessage?: (event: { data: MarkdownResponse }) => void;
+      onerror?: () => void;
+      postMessage = vi.fn<(request: MarkdownRequest) => void>();
+      terminate = vi.fn();
+      constructor() { workers.push(this); }
+      reply(id: number, chunks: ParsedChunk[], reuse = 0) {
+        return act(async () => this.onmessage?.({ data: { id, kind: "preview", chunks, math: false, reuse } }));
+      }
+    }
+    const long = (heading: string) => `# ${heading}\n\n${"本文".repeat(50_000)}`;
+    const chunk = (key: string, html: string): ParsedChunk => ({ key, parts: [{ html }] });
+
+    beforeEach(() => {
+      workers.length = 0;
+      vi.stubGlobal("Worker", TestWorker);
+    });
+
+    it("連続追記は最新の本文にまとめ、変わらない塊は残して生 HTML だけを無害化する", async () => {
+      mockConvertFileSrc("macos");
+      show(long("長文"));
+      const worker = workers[0];
+      expect(worker.postMessage).toHaveBeenCalledOnce();
+      expect(host.querySelector("h1")).toBeNull();
+      show(long("長文") + "中間の追記");
+      show(long("長文") + "最後の追記");
+      expect(worker.postMessage).toHaveBeenCalledOnce();
+
+      await worker.reply(1, [chunk("first", "<h1>長文</h1>"), chunk("tail-1", "<p>元の末尾</p>")]);
+      const heading = host.querySelector("h1");
+      expect(heading?.textContent).toBe("長文");
+      expect(worker.postMessage).toHaveBeenCalledTimes(2);
+      expect(worker.postMessage.mock.calls[1][0].job.source).toBe(long("長文") + "最後の追記");
+      await worker.reply(2, [{ key: "tail-2", parts: [{ raw: true, html: '<p><img src="photo.png" onerror="void 0">最後の追記</p>' }] }], 1);
+
+      expect(host.querySelector("h1")).toBe(heading);
+      expect(host.querySelector("p")?.textContent).toBe("最後の追記");
+      expect(host.querySelector("img")?.getAttribute("src")?.split("?")[0]).toBe("asset://localhost/%2Fworkspace%2Fphoto.png");
+      expect(host.querySelector("img")?.hasAttribute("onerror")).toBe(false);
+    });
+
+    it("次の追記が解析待ちでも、表示した版の変更帯と右端の印を出す", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
+      vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+      const content = long("長文");
+      const original: DocTab = { id: "note", kind: "doc", path: "/note.md", content, saved: content, mode: "view" };
+      const append = (tab: DocTab, text: string) => {
+        const content = `${tab.content}\n\n${text}`;
+        return markExternalUpdate(tab, { ...tab, content, saved: content });
+      };
+      const noop = () => {};
+      const showPane = (tab: DocTab) => act(() => root.render(
+        <PreviewPane id="preview" tab={tab} initialScroll={0} onScroll={noop} eager
+          find={{ open: false, query: "", index: 0, focus: 0 }} setFind={noop} onOutline={noop} onOpenLink={onOpenLink} />,
+      ));
+      const marked = () => [...host.querySelectorAll(".live-change")].map((element) => element.textContent);
+
+      try {
+        showPane(original);
+        const worker = workers[0];
+        await worker.reply(1, [chunk("body", '<p data-line="2" data-line-end="3">本文</p>')]);
+        const first = append(original, "先の追記");
+        showPane(first);
+        showPane(append(first, "次の追記"));
+        expect(worker.postMessage).toHaveBeenCalledTimes(2);
+
+        await worker.reply(2, [chunk("first", '<p data-line="4" data-line-end="5">先の追記</p>')], 1);
+        await act(() => vi.advanceTimersByTimeAsync(40));
+        expect(host.querySelector(".markdown-body")?.hasAttribute("data-parsing")).toBe(true);
+        expect(marked()).toEqual(["先の追記"]);
+        expect(host.querySelectorAll(".ruler-change")).toHaveLength(1);
+
+        await worker.reply(3, [chunk("next", '<p data-line="6" data-line-end="7">次の追記</p>')], 2);
+        await act(() => vi.advanceTimersByTimeAsync(40));
+        expect(marked()).toEqual(["先の追記", "次の追記"]);
+        expect(host.querySelectorAll(".ruler-change")).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("タブを切り替えると以前の Worker を止め、読み込めない場合は従来の表示に戻す", async () => {
+      show(long("前のタブ"));
+      const old = workers[0];
+      show(long("次のタブ"), undefined, "new");
+      expect(old.terminate).toHaveBeenCalledOnce();
+      await old.reply(1, [chunk("stale", "<h1>前のタブ</h1>")]);
+      expect(host.querySelector("h1")).toBeNull();
+
+      const current = workers[1];
+      await act(async () => current.onerror?.());
+      expect(current.terminate).toHaveBeenCalledOnce();
+      expect(host.querySelector("h1")?.textContent).toBe("次のタブ");
+    });
+
+    it("印刷用の描画は Worker から本文が戻るまで待つ", async () => {
+      show(long("印刷"));
+      const ready = vi.fn();
+      const result = renderAllPending(host.querySelector<HTMLElement>(".markdown-body")!).then(ready);
+      await Promise.resolve();
+      expect(ready).not.toHaveBeenCalled();
+      await workers[0].reply(1, [chunk("body", "<h1>印刷</h1>")]);
+      await result;
+      expect(ready).toHaveBeenCalledOnce();
+      expect(host.querySelector("h1")?.textContent).toBe("印刷");
+    });
+
+    it("解析が 300ms を超えても、描画後に保存したスクロール位置へ戻る", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+      const content = long("スクロール");
+      const tab: DocTab = { id: "note", kind: "doc", path: "/note.md", content, saved: content, mode: "view" };
+      try {
+        const noop = () => {};
+        act(() => root.render(<PreviewPane id="preview" tab={tab} initialScroll={240} onScroll={noop}
+          find={{ open: false, query: "", index: 0, focus: 0 }} setFind={noop} onOutline={noop} onOpenLink={onOpenLink} />));
+        const body = host.querySelector<HTMLDivElement>(".pane-body")!;
+        await act(() => vi.advanceTimersByTimeAsync(500));
+        expect(body.scrollTop).toBe(0);
+        await workers[0].reply(1, [chunk("body", "<h1>スクロール</h1>")]);
+        expect(body.scrollTop).toBe(240);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe("外部からの本文更新", () => {

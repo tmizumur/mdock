@@ -837,6 +837,24 @@ fn save_session(
     )
 }
 
+#[tauri::command]
+fn load_session_scrolls(app: AppHandle, window: WebviewWindow) -> Result<Option<String>, String> {
+    Ok(session_files::load_scrolls(
+        &config_dir(&app)?,
+        &session_name(window.label()),
+    ))
+}
+
+#[tauri::command]
+fn save_session_scrolls(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<exit::ExitState>,
+    json: String,
+) -> Result<(), String> {
+    state.save_session_scrolls(&config_dir(&app)?, window.label(), &json)
+}
+
 /// 文字サイズ・本文幅・折り返しなど、アプリ全体の設定（settings.json）。変わったら全ウィンドウに知らせる。
 #[tauri::command]
 fn load_settings(app: AppHandle) -> Result<Option<String>, String> {
@@ -1314,6 +1332,8 @@ pub fn run() {
             search_cancel,
             load_session,
             save_session,
+            load_session_scrolls,
+            save_session_scrolls,
             read_versions::load_read_version,
             read_versions::remember_read_version,
             load_settings,

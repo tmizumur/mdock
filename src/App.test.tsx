@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import type { Entry, ReadVersionWrite } from "./lib/api";
+import { presetLayout } from "./lib/layout";
 import { DEFAULT_SETTINGS, SettingsProvider } from "./lib/settings";
 import { defaultSession, type Session } from "./lib/tabs";
 
@@ -27,6 +28,9 @@ const finder = vi.fn();
 const clipboard = vi.fn(async () => {});
 const sameFile = vi.fn();
 const readDirectories = vi.fn();
+const readTree = vi.fn();
+const statFiles = vi.fn();
+const readDocument = vi.fn<(path: string) => Promise<void> | undefined>();
 const commitComparison = vi.fn();
 const rememberVersion = vi.fn<(path: string, text: string) => ReadVersionWrite>();
 const diskWrites = vi.fn();
@@ -56,6 +60,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   sameFile.mockReset().mockReturnValue(false);
   readDirectories.mockReset();
+  statFiles.mockReset();
+  readDocument.mockReset();
   commitComparison.mockReset();
   rememberVersion.mockReset().mockImplementation((path, text) => {
     const previous = readVersions.get(path) ?? null;
@@ -94,14 +100,21 @@ beforeEach(() => {
     if (command === "read_commit_comparison") return commitComparison(args);
     if (command === "write_text") return diskWrites(args);
     if (command === "take_pending_opens") return [];
-    if (command === "read_tree") return diskEntries;
+    if (command === "read_tree") {
+      readTree(args);
+      return diskEntries;
+    }
     if (command === "read_dirs") return readDirectories(args);
+    if (command === "stat_paths") return statFiles(args);
     if (command === "is_same_file") return sameFile(args);
     if (command === "read_text") {
       const { path } = args as { path: string };
-      if (path === missingPath) throw { code: "not_found" };
-      const text = diskText.get(path) ?? "本文";
-      return { text, encoding: "UTF-8", bom: false, lossy: false, diskStamp: { mtime: diskTimes.get(path) ?? 1, size: text.length } };
+      const read = () => {
+        if (path === missingPath) throw { code: "not_found" };
+        const text = diskText.get(path) ?? "本文";
+        return { text, encoding: "UTF-8", bom: false, lossy: false, diskStamp: { mtime: diskTimes.get(path) ?? 1, size: text.length } };
+      };
+      return readDocument(path)?.then(read) ?? read();
     }
     if (command === "plugin:opener|reveal_item_in_dir") finder(args);
   }, { shouldMockEvents: true });
@@ -140,6 +153,79 @@ const namedDiff = async (path: string, label: string) => {
   await act(() => vi.advanceTimersByTimeAsync(1));
 };
 const diffTexts = () => ["del", "add"].map((kind) => host.querySelector(`.diff-row .code.${kind}`)?.textContent);
+
+it("起動時は各ペインの選択中のタブだけ読み、背面の読み込み中も選んだタブを優先する", async () => {
+  const last = "/last.md";
+  const priority = "/priority.md";
+  session.layout = presetLayout("cols2", ["p0", "p1"]);
+  session.panes = {
+    p0: { active: 1, tabs: [outside, api, last].map((path) => ({ path, scroll: 0, mode: "view" })) },
+    p1: { active: 0, tabs: [web, priority].map((path) => ({ path, scroll: 0, mode: "view" })) },
+  };
+  let finishRead!: () => void;
+  const slow = new Promise<void>((resolve) => { finishRead = resolve; });
+  readDocument.mockImplementation((path) => path === outside ? slow : undefined);
+  const reads = () => readDocument.mock.calls.map(([path]) => path);
+
+  await show();
+  expect(reads()).toEqual([api, web]);
+  expect(tab(api).getAttribute("aria-selected")).toBe("true");
+  expect(tab(web).getAttribute("aria-selected")).toBe("true");
+  expect(host.querySelectorAll(".tab")).toHaveLength(5);
+  await act(() => vi.advanceTimersByTimeAsync(40));
+  expect(reads()).toEqual([api, web, outside]);
+  await act(() => vi.advanceTimersByTimeAsync(120));
+  expect(reads()).toHaveLength(3);
+
+  await act(async () => activateTab(priority));
+  expect(reads()).toEqual([api, web, outside, priority]);
+  expect(tab(priority).getAttribute("aria-selected")).toBe("true");
+  await act(async () => finishRead());
+  await act(() => vi.advanceTimersByTimeAsync(40));
+  expect(reads()).toEqual([api, web, outside, priority, last]);
+});
+
+it("復元中の通知が連続してもタブを表示し、次のタブの復元と通常の監視を進める", async () => {
+  const next = "/next.md";
+  session.panes.p0 = { active: 1, tabs: [outside, api, next].map((path) => ({ path, scroll: 0, mode: "view" })) };
+  let finishRead!: () => void;
+  readDocument.mockImplementation((path) => path === outside ? new Promise((resolve) => { finishRead = resolve; }) : undefined);
+
+  await show();
+  await act(() => vi.advanceTimersByTimeAsync(40));
+  await act(async () => activateTab(outside));
+  expect(host.querySelector(".placeholder")?.textContent).toBe("読み込み中…");
+
+  await externalChange(outside, "最初の更新");
+  await act(async () => finishRead());
+  expect(host.querySelector(".placeholder")?.textContent).toBe("読み込み中…");
+  await externalChange(outside, "再試行中の更新");
+  await act(async () => finishRead());
+  expect(host.querySelector(".placeholder")).toBeNull();
+  expect(rememberVersion).toHaveBeenCalledWith(outside, "再試行中の更新");
+  expect(readDocument.mock.calls.filter(([path]) => path === outside)).toHaveLength(3);
+
+  await act(() => vi.advanceTimersByTimeAsync(40));
+  expect(readDocument).toHaveBeenCalledWith(next);
+  diskText.set(outside, "通常の監視で取得した本文");
+  await act(async () => finishRead());
+  expect(rememberVersion).toHaveBeenCalledWith(outside, "通常の監視で取得した本文");
+});
+
+it("最上位にファイルが追加されたら、ルートの 1 階層だけ読み直す", async () => {
+  session.root = folder;
+  await show();
+  readTree.mockClear();
+  const added: Entry = { path: `${folder}/new.md`, name: "new.md", is_dir: false, children: [] };
+  statFiles.mockResolvedValue([{ exists: true, is_dir: false, mtime: 1, size: 20 }]);
+  readDirectories.mockResolvedValue([[...entries.map((entry) => ({ ...entry, children: [], loaded: false })), added]]);
+  await act(() => emit("fs-change", { paths: [added.path], rescan: false }));
+
+  expect(readDirectories).toHaveBeenCalledExactlyOnceWith({ dirs: [folder], root: folder, maxDepth: 1 });
+  expect(readTree).not.toHaveBeenCalled();
+  expect([...host.querySelectorAll(".tree-name")].map((entry) => entry.textContent)).toContain(added.name);
+  expect(host.querySelectorAll('.tree-name[title="README.md"]')).toHaveLength(2);
+});
 
 function dragOutline(deltaY: number) {
   const handle = separator();
@@ -233,6 +319,7 @@ it.each(["Finder で表示", "パスをコピー", "ツリーで表示"])("メ�
   session.root = folder;
   session.panes.p0.tabs = [api, outside].map((path) => ({ path, scroll: 0, mode: "view" }));
   await show();
+  await act(() => vi.advanceTimersByTimeAsync(40));
   const id = tab(outside).dataset.tabId;
   openMenu(outside);
   expect(menuItem("ツリーで表示").disabled).toBe(true);
@@ -248,6 +335,43 @@ it.each(["Finder で表示", "パスをコピー", "ツリーで表示"])("メ�
   if (action === "Finder で表示") expect(finder).toHaveBeenCalledExactlyOnceWith({ paths: [renamed.path] });
   else if (action === "パスをコピー") expect(clipboard).toHaveBeenCalledExactlyOnceWith(renamed.path);
   else expect(selectedTreeName()).toBe(renamed.name);
+});
+
+it.each([true, false])("復元中のファイルが移動したら下書きとスクロール位置を引き継ぐ（旧パスの応答が先: %s）", async (oldFirst) => {
+  const moved = "/outside/moved.md";
+  const draft = { path: outside, mode: "view", scroll: 180, draft: "作業中の下書き", draftBase: "元の本文" } as const;
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }, draft];
+  diskText.set(moved, draft.draftBase);
+  diskTimes.set(moved, 7);
+  await show();
+
+  let finishOld!: () => void;
+  let finishMoved!: () => void;
+  readDocument.mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }));
+  readDocument.mockImplementation((path) => path === moved ? new Promise((resolve) => { finishMoved = resolve; }) : undefined);
+  await act(() => vi.advanceTimersByTimeAsync(40));
+  const id = tab(outside).dataset.tabId;
+  await act(async () => activateTab(outside));
+  missingPath = outside;
+  await act(() => emit("fs-change", { paths: [outside, moved], rescan: false }));
+
+  if (oldFirst) {
+    await act(async () => finishOld());
+    expect(host.querySelector(".placeholder")?.textContent).toBe("読み込み中…");
+  }
+  await act(async () => finishMoved());
+  expect(tab(moved).dataset.tabId).toBe(id);
+  expect(tab(outside)).toBeNull();
+  expect(host.querySelector(".placeholder, .file-notice")).toBeNull();
+  if (!oldFirst) await act(async () => finishOld());
+  expect(readDocument.mock.calls.filter(([path]) => path === outside)).toHaveLength(2);
+
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(session.panes.p0.tabs[1]).toMatchObject({ ...draft, path: moved });
+  await act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, cancelable: true })));
+  expect(diskWrites).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    path: moved, content: draft.draft, expected: { mtime: 7, size: draft.draftBase.length },
+  }));
 });
 
 it("展開済みのフォルダの読み込みに失敗しても、同じタブからツリーで表示し直せる", async () => {

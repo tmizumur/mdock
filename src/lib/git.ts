@@ -56,10 +56,10 @@ function buildLookup(root: string, list: GitEntry[]): GitLookup {
   };
 }
 
-/**
- * 開いているフォルダの git の状態。ファイルの変更（.git の中の変更＝コミットやステージも含む）のたびに、
- * すぐ（80ms ほどまとめてから）読み直す。読み直している間に変更があれば、終わってからもう一度読む。
- */
+const REFRESH_DELAY_MS = 80;
+const BURST_INTERVAL_MS = 1000;
+
+/** ファイルの変更が続く間は読み直しをまとめ、前回の完了から 1 秒空ける。.git の変更も対象。 */
 export function useGitStatus(root: string | null, enabled: boolean, counts: boolean) {
   const [status, setStatus] = useState<(GitStatus & { root: string }) | null>(null);
 
@@ -67,13 +67,16 @@ export function useGitStatus(root: string | null, enabled: boolean, counts: bool
     if (!root) return;
     let alive = true;
     let running = false;
-    let again = false;
+    let lastChange = -Infinity;
+    let lastFinish = -Infinity;
+    let changeAt = Infinity;
+    let focusAt = Infinity;
+    let burst = false;
     let timer: number | undefined;
     const run = async () => {
-      if (running) {
-        again = true;
-        return;
-      }
+      changeAt = Infinity;
+      focusAt = Infinity;
+      burst = false;
       running = true;
       try {
         const status = await gitStatus(root, enabled, counts);
@@ -88,19 +91,33 @@ export function useGitStatus(root: string | null, enabled: boolean, counts: bool
         console.warn("git status", e);
       } finally {
         running = false;
-        if (again && alive) {
-          again = false;
-          schedule();
-        }
+        lastFinish = Date.now();
+        if (alive) arm();
       }
     };
-    const schedule = () => {
+    const arm = () => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(run, 80);
+      const nextChange = burst ? Math.max(changeAt, lastFinish + BURST_INTERVAL_MS) : changeAt;
+      const next = Math.min(nextChange, focusAt);
+      if (!running && Number.isFinite(next)) timer = window.setTimeout(run, Math.max(0, next - Date.now()));
+    };
+    const onChange = () => {
+      const now = Date.now();
+      const continued = now - lastChange < BURST_INTERVAL_MS;
+      lastChange = now;
+      if (!Number.isFinite(changeAt) || (continued && !burst)) {
+        changeAt = Math.min(changeAt, now + REFRESH_DELAY_MS);
+        burst = continued;
+        arm();
+      }
     };
     run();
-    // ファイルの変更と同じタイミングで読み直す。ウィンドウに戻ってきたときも（取りこぼし対策）
-    const uns = [listen("fs-change", schedule), getCurrentWindow().onFocusChanged(({ payload }) => payload && schedule())];
+    // ウィンドウに戻ってきたときも確認する（取りこぼし対策）
+    const uns = [listen("fs-change", onChange), getCurrentWindow().onFocusChanged(({ payload }) => {
+      if (!payload) return;
+      focusAt = Math.min(focusAt, Date.now() + REFRESH_DELAY_MS);
+      arm();
+    })];
     return () => {
       alive = false;
       window.clearTimeout(timer);

@@ -101,6 +101,18 @@ pub(super) fn save(dir: &Path, name: &str, version: &str, json: &str) -> Result<
     write_atomic(&path, json)
 }
 
+fn scroll_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name).with_extension("scroll.json")
+}
+
+pub(super) fn load_scrolls(dir: &Path, name: &str) -> Option<String> {
+    fs::read_to_string(scroll_path(dir, name)).ok()
+}
+
+pub(super) fn save_scrolls(dir: &Path, name: &str, json: &str) -> Result<(), String> {
+    write_atomic(&scroll_path(dir, name), json)
+}
+
 pub(super) fn remove(dir: &Path, name: &str) -> Result<(), String> {
     let approved_path = dir.join(APPROVED);
     if let Some(mut approved) = approved_for_write(&approved_path)?
@@ -108,10 +120,14 @@ pub(super) fn remove(dir: &Path, name: &str) -> Result<(), String> {
     {
         write_sessions(&approved_path, &approved)?;
     }
-    match fs::remove_file(dir.join(name)) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
+    for path in [dir.join(name), scroll_path(dir, name)] {
+        if let Err(e) = fs::remove_file(path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e.to_string());
+        }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -186,6 +202,26 @@ impl Drop for StagedSessions {
 mod tests {
     use super::*;
     use crate::text_file::tests::TempDir;
+
+    #[test]
+    fn scroll_saves_are_per_window_and_keep_the_draft_file() {
+        let dir = TempDir::new();
+        let main = "session.json";
+        let second = "session-second.json";
+        save(&dir.0, main, "0.1.0", "draft").unwrap();
+        save_scrolls(&dir.0, main, "10").unwrap();
+        save_scrolls(&dir.0, second, "20").unwrap();
+        save_scrolls(&dir.0, main, "30").unwrap();
+
+        assert_eq!(fs::read_to_string(dir.0.join(main)).unwrap(), "draft");
+        assert_eq!(load_scrolls(&dir.0, main).as_deref(), Some("30"));
+        assert_eq!(load_scrolls(&dir.0, second).as_deref(), Some("20"));
+
+        remove(&dir.0, main).unwrap();
+        assert!(!dir.0.join(main).exists());
+        assert_eq!(load_scrolls(&dir.0, main), None);
+        assert_eq!(load_scrolls(&dir.0, second).as_deref(), Some("20"));
+    }
 
     #[test]
     fn corrupt_common_session_does_not_stop_window_autosaves() {

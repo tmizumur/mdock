@@ -63,7 +63,7 @@ export default function App() {
   const session = useRestoreSession(folder, workspace);
   const { ready, sidebarLayout, outlineHeight } = session;
   const readVersions = useReadVersions(ready, ws, setError);
-  const { schedulePersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError, readVersions.flush);
+  const { schedulePersist, scheduleScrollPersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError, readVersions.flush);
   useWindowTitle(root);
   const { refreshTree } = useLiveReload(ready, folder, workspace);
   const pickFiles = useFileOpen(ready, folder, workspace, setError);
@@ -127,7 +127,7 @@ export default function App() {
       scrollOf={(id) => scrolls.current.get(id) ?? 0}
       onScroll={(id, position) => {
         scrolls.current.set(id, position);
-        schedulePersist();
+        scheduleScrollPersist();
       }}
       onDiffExpand={(id, expanded) => updateActiveTab(i, (t) => t.kind === "diff" && t.id === id ? { ...t, expanded } : t)}
       onPreviewScroll={(id, top) => previewScrolls.current.set(id, top)}

@@ -313,6 +313,16 @@ impl ExitState {
         let _ = session_files::remove(dir, name);
     }
 
+    pub(super) fn save_session_scrolls(
+        &self,
+        dir: &Path,
+        label: &str,
+        json: &str,
+    ) -> Result<(), String> {
+        let _guard = self.0.lock().unwrap();
+        session_files::save_scrolls(dir, &crate::session_name(label), json)
+    }
+
     async fn wait_for_window(
         &self,
         id: u32,

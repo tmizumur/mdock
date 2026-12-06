@@ -12,7 +12,10 @@ export const mapPanes = (w: Workspace, fn: (p: PaneState, id: string) => PaneSta
 };
 export const allTabs = (w: Workspace) => Object.values(w.panes).flatMap((p) => p.tabs);
 /** 開いているファイル（差分の左右も含む、重複なし） */
-export const filesOf = (w: Workspace) => [...new Set(allTabs(w).flatMap((t) => t.kind === "doc" ? [t.path] : t.comparison ? [] : [t.left, t.right]))];
+export const filesOf = (w: Workspace, loadedOnly = false) => [...new Set(allTabs(w).flatMap((t) => {
+  if (loadedOnly && t.restore) return [];
+  return t.kind === "doc" ? [t.path] : t.comparison ? [] : [t.left, t.right];
+}))];
 /** すべてのタブに fn を当てる。どのタブも変わらなければ元の w を返す（再描画しない） */
 export const mapTabs = (w: Workspace, fn: (t: Tab) => Tab): Workspace => {
   let any = false;
