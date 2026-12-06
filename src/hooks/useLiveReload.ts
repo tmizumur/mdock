@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { type Entry, type TextInfo, norm, readDirs, readTextResult, readTree, statPaths, watchFiles } from "../lib/api";
 import { type FsChange, FILES_CHANGED, changeMatcher, dirsToReread, indexTree, irrelevantForTree, isMoveMatch, matchedAncestor, pathKey, sameEntries, spliceTree } from "../lib/liveReload";
-import { type DocTab, type Tab, isDirty, receiveDiffText, receiveDocText, sameDocDiskState } from "../lib/tabs";
+import { type DocTab, type Tab, isDirty, markExternalUpdate, receiveDiffText, receiveDocText, sameDocDiskState } from "../lib/tabs";
 import { allTabs, filesOf, mapTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
 import { type useWorkspace } from "./useWorkspace";
@@ -90,7 +90,7 @@ export function useLiveReload(
           const prior = before.get(t.id);
           if (!prior) return t;
           if (t.kind === "diff") {
-            if (prior.kind !== "diff") return t;
+            if (prior.kind !== "diff" || t.comparison) return t;
             let next = t;
             for (const side of ["left", "right"] as const) {
               const path = t[side];
@@ -109,11 +109,11 @@ export function useLiveReload(
           const result = resultFor(t.path);
           const force = forced.has(t.path) || undefined;
           if (!result) return t;
-          if (result.info) return receiveDocText(t, result.info, force);
+          if (result.info) return markExternalUpdate(t, receiveDocText(t, result.info, force));
           const to = moved.get(t.path);
           if (to && !t.readError) return { ...receiveDocText(t, to.info, force), path: to.path };
           if (result.error.code === "not_found" && !t.readError) {
-            return t.deleted ? t : { ...t, deleted: true, external: undefined };
+            return t.deleted ? t : { ...t, deleted: true, external: undefined, comparedExternal: undefined };
           }
           if (isDirty(t) && !t.readError) {
             return { ...t, deleted: false, external: undefined, externalReadError: result.error };

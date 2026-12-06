@@ -9,6 +9,7 @@ export type Heading = OutlineHeading & { top: number };
  */
 export function useOutline(scroller: React.RefObject<HTMLDivElement | null>, version: number) {
   const [headings, setHeadings] = useState<Heading[]>([]);
+  const [changedTops, setChangedTops] = useState<number[]>([]);
   const [metrics, setMetrics] = useState({ scrollTop: 0, scrollHeight: 1, clientHeight: 1 });
   const raf = useRef(0);
 
@@ -28,6 +29,7 @@ export function useOutline(scroller: React.RefObject<HTMLDivElement | null>, ver
         top: el.getBoundingClientRect().top - base,
       }));
       setHeadings(hs);
+      setChangedTops(Array.from(sc.querySelectorAll(".markdown-body .live-change"), (el) => el.getBoundingClientRect().top - base));
       setMetrics({ scrollTop: sc.scrollTop, scrollHeight: Math.max(1, sc.scrollHeight), clientHeight: sc.clientHeight });
     });
   }, [scroller]);
@@ -56,7 +58,7 @@ export function useOutline(scroller: React.RefObject<HTMLDivElement | null>, ver
   let current = -1;
   for (let i = 0; i < headings.length && headings[i].top <= line; i++) current = i;
   if (current < 0 && headings[0]?.top < metrics.clientHeight) current = 0;
-  return { headings, metrics, current };
+  return { headings, metrics, current, changedTops };
 }
 
 type Props = {
@@ -64,6 +66,7 @@ type Props = {
   metrics: { scrollTop: number; scrollHeight: number; clientHeight: number };
   /** 検索の一致箇所（本文の先頭からの px） */
   marks?: number[];
+  changedTops?: number[];
   onScrollTo: (top: number) => void;
 };
 
@@ -71,7 +74,7 @@ type Props = {
  * VS Code の概要ルーラーのような、プレビュー右端の細い帯。
  * 見出しの位置に目盛り、今見えている範囲に半透明の枠。クリック・ドラッグでその位置へ移動する。
  */
-export default function OverviewRuler({ headings, metrics, marks, onScrollTo }: Props) {
+export default function OverviewRuler({ headings, metrics, marks, changedTops, onScrollTo }: Props) {
   const bar = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<{ y: number; text: string } | null>(null);
   const dragging = useRef(false);
@@ -105,7 +108,7 @@ export default function OverviewRuler({ headings, metrics, marks, onScrollTo }: 
     setHover(best ? { y: (best.top / scrollHeight) * r.height, text: best.text } : null);
   };
 
-  if (scrollHeight <= clientHeight + 1 && !headings.length) return <div className="ruler" />;
+  if (scrollHeight <= clientHeight + 1 && !headings.length && !changedTops?.length) return <div className="ruler" />;
 
   return (
     <div
@@ -133,6 +136,7 @@ export default function OverviewRuler({ headings, metrics, marks, onScrollTo }: 
         className="ruler-view"
         style={{ top: `min(calc(100% - 4px), ${pct(scrollTop)})`, height: `max(4px, ${pct(Math.min(scrollHeight, clientHeight))})` }}
       />
+      {changedTops?.map((top, i) => <div key={i} className="ruler-change" style={{ top: pct(top) }} />)}
       {hover && (
         <div className="ruler-tip" style={{ top: hover.y }}>
           {hover.text}

@@ -6,7 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
-import type { Entry } from "./lib/api";
+import type { Entry, ReadVersionWrite } from "./lib/api";
 import { DEFAULT_SETTINGS, SettingsProvider } from "./lib/settings";
 import { defaultSession, type Session } from "./lib/tabs";
 
@@ -27,7 +27,13 @@ const finder = vi.fn();
 const clipboard = vi.fn(async () => {});
 const sameFile = vi.fn();
 const readDirectories = vi.fn();
+const commitComparison = vi.fn();
+const rememberVersion = vi.fn<(path: string, text: string) => ReadVersionWrite>();
+const diskWrites = vi.fn();
 let diskEntries: Entry[];
+let diskText: Map<string, string>;
+let diskTimes: Map<string, number>;
+let readVersions: Map<string, string>;
 let missingPath: string | undefined;
 let session: Session;
 let host: HTMLDivElement;
@@ -42,6 +48,7 @@ function rect(element: HTMLElement) {
   if (element.matches(".sidebar-explorer > .sep")) return new DOMRect(0, 408, 264, 1);
   if (element.matches("#outline")) return new DOMRect(0, 409, 264, 192);
   if (element.matches(".tree")) return new DOMRect(0, 38, 264, 370);
+  if (element.matches(".diff-body")) return new DOMRect(265, 38, 735, 400);
   return new DOMRect();
 }
 
@@ -49,11 +56,22 @@ beforeEach(() => {
   vi.clearAllMocks();
   sameFile.mockReset().mockReturnValue(false);
   readDirectories.mockReset();
+  commitComparison.mockReset();
+  rememberVersion.mockReset().mockImplementation((path, text) => {
+    const previous = readVersions.get(path) ?? null;
+    readVersions.set(path, text);
+    return { previous, status: "stored" };
+  });
+  diskWrites.mockReset().mockReturnValue({ mtime: 10, size: 0 });
   diskEntries = entries;
+  diskText = new Map();
+  diskTimes = new Map();
+  readVersions = new Map();
   missingPath = undefined;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   // jsdom にはレイアウトがないので、実物の分割ハンドルに座標だけ与える。
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) { return rect(this); });
   for (const [prop, dimension] of [
@@ -67,13 +85,23 @@ beforeEach(() => {
   mockIPC((command, args) => {
     if (command === "load_session") return JSON.stringify(session);
     if (command === "save_session") session = JSON.parse((args as { json: string }).json);
+    if (command === "plugin:window|is_focused") return true;
+    if (command === "remember_read_version") {
+      const { path, text } = args as { path: string; text: string };
+      return rememberVersion(path, text);
+    }
+    if (command === "load_read_version") return readVersions.get((args as { path: string }).path) ?? null;
+    if (command === "read_commit_comparison") return commitComparison(args);
+    if (command === "write_text") return diskWrites(args);
     if (command === "take_pending_opens") return [];
     if (command === "read_tree") return diskEntries;
     if (command === "read_dirs") return readDirectories(args);
     if (command === "is_same_file") return sameFile(args);
     if (command === "read_text") {
-      if ((args as { path: string }).path === missingPath) throw { code: "not_found" };
-      return { text: "本文", encoding: "UTF-8", bom: false, lossy: false, diskStamp: { mtime: 1, size: 6 } };
+      const { path } = args as { path: string };
+      if (path === missingPath) throw { code: "not_found" };
+      const text = diskText.get(path) ?? "本文";
+      return { text, encoding: "UTF-8", bom: false, lossy: false, diskStamp: { mtime: diskTimes.get(path) ?? 1, size: text.length } };
     }
     if (command === "plugin:opener|reveal_item_in_dir") finder(args);
   }, { shouldMockEvents: true });
@@ -100,6 +128,18 @@ const tab = (path: string) => host.querySelector<HTMLElement>(`.tab[title="${pat
 const openMenu = (path: string) => act(() => tab(path).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
 const menuItem = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) => item.textContent === label)!;
 const selectedTreeName = () => host.querySelector(".tree-row.selected .tree-name")?.textContent;
+const activateTab = (path: string) => act(() => tab(path).dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+const externalChange = (path: string, text: string) => {
+  diskText.set(path, text);
+  diskTimes.set(path, (diskTimes.get(path) ?? 1) + 1);
+  return act(() => emit("fs-change", { paths: [path], rescan: false }));
+};
+const namedDiff = async (path: string, label: string) => {
+  openMenu(path);
+  await act(() => menuItem(label).click());
+  await act(() => vi.advanceTimersByTimeAsync(1));
+};
+const diffTexts = () => ["del", "add"].map((kind) => host.querySelector(`.diff-row .code.${kind}`)?.textContent);
 
 function dragOutline(deltaY: number) {
   const handle = separator();
@@ -251,3 +291,205 @@ it.each(["成功", "失敗", "例外"])("パスをコピーする代替処理の
     Reflect.deleteProperty(document, "execCommand");
   }
 });
+
+it("前回読んだ版を保ったまま閲覧中の変更を比較し、再起動後も前回の版を使う", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+  diskText.set(api, "最初に読んだ内容");
+  await show();
+  expect(readVersions.get(api)).toBe("最初に読んだ内容");
+
+  await externalChange(api, "途中の内容");
+  await externalChange(api, "最後に読んだ内容");
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(diffTexts()).toEqual(["最初に読んだ内容", "最後に読んだ内容"]);
+  expect(host.querySelector(".diff-file.del")?.textContent).toBe("前回読んだ版");
+  expect(readVersions.get(api)).toBe("最後に読んだ内容");
+  activateTab(api);
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(diffTexts()).toEqual(["最初に読んだ内容", "最後に読んだ内容"]);
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(session.panes.p0.tabs).toHaveLength(1);
+  expect(session.panes.p0.active).toBe(0);
+
+  await act(() => view.unmount());
+  view = createRoot(host);
+  diskText.set(api, "再起動後の内容");
+  await show();
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(diffTexts()).toEqual(["最後に読んだ内容", "再起動後の内容"]);
+});
+
+it("裏のタブの変更は開き直すまで読んだ版に含めない", async () => {
+  session.panes.p0.tabs = [api, web].map((path) => ({ path, scroll: 0, mode: "view" }));
+  diskText.set(api, "前に読んだ内容");
+  await show();
+  activateTab(web);
+  await externalChange(api, "未読の途中の変更");
+  await externalChange(api, "未読の最後の変更");
+  expect(readVersions.get(api)).toBe("前に読んだ内容");
+
+  activateTab(api);
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(diffTexts()).toEqual(["前に読んだ内容", "未読の最後の変更"]);
+});
+
+it("履歴のない初回閲覧では現在の本文を比較元にせず、外部更新後は実際に読んだ版を使う", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+  diskText.set(api, "最初に読んだ内容");
+  await show();
+
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(host.querySelector(".error")?.textContent).toBe("前回読んだ版がありません。");
+  expect(host.querySelector(".diff")).toBeNull();
+
+  await externalChange(api, "新しい内容");
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(diffTexts()).toEqual(["最初に読んだ内容", "新しい内容"]);
+});
+
+it("文字数が少なくても UTF-8 で上限を超える文書は、履歴がなければ容量超過を表示する", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+  diskText.set(api, "あ".repeat(400_000));
+  await show();
+
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(rememberVersion).not.toHaveBeenCalled();
+  expect(host.querySelector(".error")?.textContent).toContain("上限は UTF-8 で 1 MiB");
+  expect(host.querySelector(".diff")).toBeNull();
+});
+
+it.each(["書き込み失敗の応答", "書き込みコマンドの例外"])("%sを表示し、開き直しても現在の本文を比較元にしない", async (failure) => {
+  session.panes.p0.tabs = [api, web].map((path) => ({ path, scroll: 0, mode: "view" }));
+  if (failure === "書き込み失敗の応答") {
+    rememberVersion.mockReturnValueOnce({ previous: null, status: "write_failed" });
+  } else {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    rememberVersion.mockImplementationOnce(() => { throw new Error("書き込み失敗"); });
+  }
+  await show();
+
+  for (let i = 0; i < 2; i++) {
+    await namedDiff(api, "前回読んだ版との差分");
+    expect(host.querySelector(".error")?.textContent).toBe("前回読んだ版を記録できませんでした。");
+    expect(host.querySelector(".diff")).toBeNull();
+    activateTab(web);
+    activateTab(api);
+  }
+});
+
+it("履歴の書き込みに失敗しても、読み込めた過去の版とは比較できる", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+  rememberVersion.mockReturnValueOnce({ previous: "保存してあった版", status: "write_failed" });
+  await show();
+
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(diffTexts()).toEqual(["保存してあった版", "本文"]);
+});
+
+it("破損した閲覧履歴の退避と再作成を通知する", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+  const notice = "前回読んだ版の履歴が壊れています。 元の履歴を read-versions.corrupt.json に退避しました。 履歴を作り直しました。";
+  rememberVersion.mockReturnValueOnce({ previous: null, status: "stored", notice });
+  await show();
+
+  expect(host.querySelector(".error")?.textContent).toBe(notice);
+  await namedDiff(api, "前回読んだ版との差分");
+  expect(host.querySelector(".error")?.textContent).toBe(notice);
+  expect(host.querySelector(".diff")).toBeNull();
+});
+
+it("外部変更のバーから下書きと外部の本文を比較し、その間の更新でも比較を保つ", async () => {
+  session.panes.p0.tabs = [{
+    path: api, scroll: 0, mode: "view", draft: "自分の下書き", draftBase: "保存済み",
+  }];
+  diskText.set(api, "保存済み");
+  await show();
+  await externalChange(api, "外部の本文");
+  const notice = () => host.querySelector(".file-notice");
+  const compare = [...notice()!.querySelectorAll("button")].find((button) => button.textContent === "違いを見る")!;
+  await act(() => compare.click());
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(diffTexts()).toEqual(["自分の下書き", "外部の本文"]);
+  expect(host.querySelector(".diff-file.del")?.textContent).toBe("自分の編集");
+  expect(host.querySelector(".diff-file.add")?.textContent).toBe("外部の変更");
+  expect(readVersions.has(api)).toBe(false);
+
+  await externalChange(api, "その後の外部変更");
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(diffTexts()).toEqual(["自分の下書き", "外部の本文"]);
+  activateTab(api);
+  expect(notice()?.textContent).toContain("外部で変更されました");
+  expect(tab(api).querySelector('.tab-dirty')).not.toBeNull();
+});
+
+it("外部の版が変わったら再比較を促し、比較し直した版を基準に保存する", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view", draft: "自分の下書き", draftBase: "保存済み" }];
+  diskText.set(api, "保存済み");
+  await show();
+  const clickNotice = (label: string) => act(() => [...host.querySelectorAll<HTMLButtonElement>(".file-notice button")]
+    .find((button) => button.textContent === label)!.click());
+  const save = () => act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, cancelable: true })));
+  await externalChange(api, "外部の版 A");
+  await clickNotice("違いを見る");
+  // 同じ本文が書き直されたときも、比較時の diskStamp で判定する。
+  await externalChange(api, "外部の版 A");
+  await act(() => host.querySelector<HTMLButtonElement>(".tab.on .tab-close")!.click());
+  await clickNotice("自分の変更を保持");
+  expect(host.querySelector(".error")?.textContent).toContain("「違いを見る」で最新の内容を確認してください");
+
+  await externalChange(api, "外部の版 B");
+  await clickNotice("再読み込み");
+  await save();
+  expect(host.querySelector(".file-notice")?.textContent).toContain("外部で変更されました");
+  expect(diskWrites).not.toHaveBeenCalled();
+
+  await clickNotice("違いを見る");
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(diffTexts()).toEqual(["自分の下書き", "外部の版 B"]);
+  activateTab(api);
+  await clickNotice("自分の変更を保持");
+  expect(host.querySelector(".file-notice")).toBeNull();
+  await save();
+  expect(diskWrites).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    path: api, content: "自分の下書き", expected: { mtime: diskTimes.get(api), size: "外部の版 B".length },
+  }));
+});
+
+it("コミットとの差分はクリックしたファイルのコミットとディスク上の本文を並べる", async () => {
+  session.panes.p0.tabs = [
+    { path: api, scroll: 0, mode: "view" },
+    { path: web, scroll: 0, mode: "view", draft: "自分の下書き", draftBase: "保存済み" },
+  ];
+  diskText.set(web, "保存済み");
+  commitComparison.mockImplementation(({ path }: { path: string }) => ({ committed: "コミットの本文", current: diskText.get(path) }));
+  await show();
+
+  diskText.set(web, "ディスクの現在の本文");
+  await namedDiff(web, "コミットとの差分");
+  expect(commitComparison).toHaveBeenCalledExactlyOnceWith({ path: web, force: false });
+  expect(diffTexts()).toEqual(["コミットの本文", "ディスクの現在の本文"]);
+  expect(host.querySelector(".diff-file.del")?.textContent).toBe("最後のコミット");
+  expect(host.querySelector(".diff-file.add")?.textContent).toBe("現在のファイル");
+});
+
+it("Git が正規化した内容が同じならコミットとの差分なしと表示する", async () => {
+  session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+  diskText.set(api, "本文\r\n次の行\r\n");
+  commitComparison.mockReturnValue({ committed: "本文\n次の行\n", current: "本文\n次の行\n" });
+  await show();
+
+  await namedDiff(api, "コミットとの差分");
+  expect(host.querySelector(".diff-stat")?.textContent).toContain("差分はありません");
+});
+
+it.each(["このフォルダは Git で管理されていません。", "最後のコミットにこのファイルがありません。"])(
+  "コミットと比較できない理由を表示する（%s）", async (message) => {
+    session.panes.p0.tabs = [{ path: api, scroll: 0, mode: "view" }];
+    commitComparison.mockRejectedValue(message);
+    await show();
+
+    await namedDiff(api, "コミットとの差分");
+    expect(host.querySelector(".error")?.textContent).toBe(message);
+    expect(host.querySelector(".diff")).toBeNull();
+  },
+);

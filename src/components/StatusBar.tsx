@@ -15,7 +15,7 @@ const format = new Intl.NumberFormat("ja-JP");
 export default function StatusBar({ branch, modified, added, tab, fontSize }: Props) {
   const content = tab?.kind === "doc" && !tab.readError ? tab.content : undefined;
   const count = useMemo(() => content === undefined ? null : Array.from(content.replace(/\s/g, "")).length, [content]);
-  const path = tab?.kind === "doc" ? tab.path : tab && `${tab.left} ↔ ${tab.right}`;
+  const path = tab?.kind === "doc" ? tab.path : tab && (tab.comparison ? tab.right : `${tab.left} ↔ ${tab.right}`);
 
   return (
     <footer className="status-bar" aria-label="ステータスバー">

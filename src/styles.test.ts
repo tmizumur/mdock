@@ -37,3 +37,24 @@ it("macOS の視差効果を減らす設定でアニメーションと画面遷�
     element.remove();
   }
 });
+
+it("外部変更の帯は手動の動きオフと視差効果を減らす設定の両方で静止する", () => {
+  const element = document.head.appendChild(document.createElement("style"));
+  element.textContent = styles;
+  try {
+    const rules = [...element.sheet!.cssRules];
+    const ruleOf = (selector: string, list = rules) => list.find((rule): rule is CSSStyleRule =>
+      rule instanceof CSSStyleRule && rule.selectorText === selector,
+    );
+    const screen = rules.find((rule): rule is CSSMediaRule => rule instanceof CSSMediaRule && rule.conditionText === "screen")!;
+    expect(ruleOf(".markdown-body .live-change", [...screen.cssRules])?.style.animation).toContain("live-change-block");
+    expect(ruleOf(".ruler-change")?.style.animation).toContain("live-change-mark");
+    const manual = rules.find((rule): rule is CSSStyleRule =>
+      rule instanceof CSSStyleRule && rule.selectorText.split(",").map((selector) => selector.trim()).includes("html.no-motion *"),
+    );
+    expect(manual?.style.getPropertyValue("animation")).toBe("none");
+    expect(manual?.style.getPropertyPriority("animation")).toBe("important");
+  } finally {
+    element.remove();
+  }
+});
