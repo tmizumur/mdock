@@ -367,6 +367,24 @@ describe("ワークスペースの読み込みと保存", () => {
     expect(activeDoc()).toMatchObject({ saved: "編集中", deleted: false, diskStamp: savedStamp });
   });
 
+  it("復元した下書きは確認してから親フォルダを作り直す", async () => {
+    vi.mocked(readTextResult).mockResolvedValue({ error: { code: "not_found", message: "ファイルが見つかりません。" } });
+    const pane = await restorePane({ tabs: [{ path: "/moved/note.md", mode: "edit", scroll: 0, draft: "編集中", draftBase: "保存済み" }], active: 0 }, new Map());
+    act(() => workspace.updatePane("p0", () => pane));
+    const missing = { code: "missing_parent", parent: "/moved" };
+    vi.mocked(writeText).mockRejectedValueOnce(missing).mockRejectedValueOnce(missing);
+    vi.mocked(ask).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    await act(async () => { expect(await workspace.saveTab(activeDoc().id)).toBe(false); });
+    expect(ask).toHaveBeenCalledWith("フォルダを作り直して保存しますか？\n/moved", expect.any(Object));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("/moved/note.md", "編集中", expect.any(Object), "missing");
+    expect(isDirty(activeDoc())).toBe(true);
+
+    await act(async () => { expect(await workspace.saveTab(activeDoc().id)).toBe(true); });
+    expect(writeText).toHaveBeenLastCalledWith("/moved/note.md", "編集中", expect.any(Object), "missing", "/moved");
+    expect(activeDoc()).toMatchObject({ saved: "編集中", deleted: false, diskStamp: savedStamp });
+  });
+
   it.each(["left", "right"] as const)("差分の %s 側が削除されたら記録し、作り直されたら新しい内容に戻す", async (side) => {
     vi.mocked(readTextResult).mockImplementation(async (path) => success(path));
     await act(() => workspace.openFile("/left.md", "p0"));
@@ -380,6 +398,23 @@ describe("ワークスペースの読み込みと保存", () => {
     expect(currentDiff()).toMatchObject({ kind: "diff", reads: { [side]: { error } }, [`${other}Text`]: `/${other}.md` });
     await reloadFile(success("新しい内容"), path);
     expect(currentDiff()).toMatchObject({ reads: { [side]: { error: undefined } }, [`${side}Text`]: "新しい内容" });
+  });
+
+  it.each(["left", "right"] as const)("削除通知の後に差分を開くと %s 側は削除済みになる", async (side) => {
+    vi.mocked(readTextResult).mockImplementation(async (path) => success(path));
+    await act(() => workspace.openFile("/left.md", "p0"));
+    await act(() => workspace.openFile("/right.md", "p0", { split: "right" }));
+    const path = `/${side}.md`;
+    const error = { code: "not_found", message: "ファイルが見つかりません。" } as const;
+    await reloadFile({ error }, path);
+    act(() => workspace.compareWithOther("p0", 0));
+    const other = side === "left" ? "right" : "left";
+    const currentDiff = () => activeTab(workspace.ws.panes.p0);
+    expect(currentDiff()).toMatchObject({
+      kind: "diff", reads: { [side]: { error }, [other]: { error: undefined } }, [`${other}Text`]: `/${other}.md`,
+    });
+    await reloadFile(success("作り直した内容"), path);
+    expect(currentDiff()).toMatchObject({ reads: { [side]: { error: undefined } }, [`${side}Text`]: "作り直した内容" });
   });
 
   it("読めなかったバイトがあるときは同意を得てから保存し、警告を消す", async () => {

@@ -1,6 +1,9 @@
 mod exit;
 mod git;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod search;
+mod session_files;
 mod text_file;
 mod watch;
 
@@ -453,15 +456,17 @@ async fn write_text(
     encoding: Option<String>,
     bom: Option<bool>,
     expected: Option<ExpectedFile>,
+    recreate_parent: Option<String>,
 ) -> Result<DiskStamp, FileError> {
     tauri::async_runtime::spawn_blocking(move || {
-        text_file::write(
-            Path::new(&path),
-            &content,
-            encoding.as_deref(),
-            bom.unwrap_or(false),
-            expected,
-        )
+        let path = Path::new(&path);
+        let encoding = encoding.as_deref();
+        let bom = bom.unwrap_or(false);
+        if let Some(parent) = recreate_parent {
+            text_file::write_recreating_parent(path, &content, encoding, bom, Path::new(&parent))
+        } else {
+            text_file::write(path, &content, encoding, bom, expected)
+        }
     })
     .await
     .map_err(FileError::other)?
@@ -713,9 +718,13 @@ fn trash_entry(window: WebviewWindow, roots: State<Roots>, path: String) -> Resu
 /// アプリの状態（開いていたフォルダ・ファイルなど）や設定の保存先。
 /// アプリを更新しても消えない場所（~/Library/Application Support/com.mdock.app/）に置く。
 fn config_file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+    Ok(config_dir(app)?.join(name))
+}
+
+fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join(name))
+    Ok(dir)
 }
 
 /// 書き込み途中で終了しても壊れないよう、一時ファイルに書いてから置き換える
@@ -735,14 +744,33 @@ fn session_name(label: &str) -> String {
 }
 
 #[tauri::command]
-fn load_session(app: AppHandle, window: WebviewWindow) -> Result<Option<String>, String> {
-    let path = config_file(&app, &session_name(window.label()))?;
-    Ok(fs::read_to_string(path).ok())
+fn load_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<exit::ExitState>,
+) -> Result<Option<String>, String> {
+    state.load_session(
+        &config_dir(&app)?,
+        &session_name(window.label()),
+        &app.package_info().version.to_string(),
+    )
 }
 
 #[tauri::command]
-fn save_session(app: AppHandle, window: WebviewWindow, json: String) -> Result<(), String> {
-    write_atomic(&config_file(&app, &session_name(window.label()))?, &json)
+fn save_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<exit::ExitState>,
+    json: String,
+    request_id: Option<u32>,
+) -> Result<(), String> {
+    state.save_session(
+        &config_dir(&app)?,
+        window.label(),
+        &app.package_info().version.to_string(),
+        json,
+        request_id,
+    )
 }
 
 /// 文字サイズ・本文幅・折り返しなど、アプリ全体の設定（settings.json）。変わったら全ウィンドウに知らせる。
@@ -1129,7 +1157,7 @@ fn on_menu(app: &AppHandle, id: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         // ウィンドウの位置・サイズ・最大化状態を保存して、次の起動時に戻す（ウィンドウごと）
@@ -1151,8 +1179,18 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview
+                    .state::<exit::ExitState>()
+                    .page_started(webview.label());
+            }
+        })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                exit::request_close(window);
+            } else if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
                 let label = window.label().to_string();
                 app.state::<WatchState>().0.lock().unwrap().remove(&label);
@@ -1166,8 +1204,9 @@ pub fn run() {
                 {
                     generation.fetch_add(1, Ordering::Relaxed);
                 }
-                // 終了ではなくウィンドウを閉じただけなら、そのウィンドウは次回開き直さない（最後の1枚は残す）
-                if !app.state::<exit::ExitState>().destroyed(&label) {
+                // 復元後に閉じる操作を承認したウィンドウだけを、次回の復元対象から外す。
+                let state = app.state::<exit::ExitState>();
+                if state.destroyed(&label) {
                     let mut rest: Vec<String> = app
                         .webview_windows()
                         .keys()
@@ -1177,10 +1216,10 @@ pub fn run() {
                     if !rest.is_empty() {
                         rest.sort();
                         save_window_list(app, &rest);
-                        if let Ok(p) = config_file(app, &session_name(&label))
+                        if let Ok(dir) = config_dir(app)
                             && label != "main"
                         {
-                            let _ = fs::remove_file(p);
+                            state.remove_session(&dir, &session_name(&label));
                         }
                     }
                 }
@@ -1209,39 +1248,40 @@ pub fn run() {
             exit::prepare_app_exit,
             exit::exit_window_ready,
             exit::cancel_app_exit,
+            exit::relaunch_after_update,
             print_window,
             take_pending_opens,
             git_status
         ])
         .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(|app, event| match &event {
-            tauri::RunEvent::ExitRequested { code, api, .. } => {
-                if !app.webview_windows().is_empty()
-                    && !app.state::<exit::ExitState>().allow_exit(*code)
-                {
-                    api.prevent_exit();
-                    on_menu(app, "quit");
-                }
+        .expect("error while running tauri application");
+    #[cfg(target_os = "macos")]
+    macos_quit::install(app.handle()).expect("failed to install macOS termination handler");
+    app.run(|app, event| match &event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if !app.webview_windows().is_empty() && !app.state::<exit::ExitState>().exiting() {
+                api.prevent_exit();
+                exit::request_quit(app, None);
             }
-            // Finder でダブルクリック・「このアプリで開く」・Dock へのドロップ
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            tauri::RunEvent::Opened { urls } => {
-                let paths: Vec<String> = urls
-                    .iter()
-                    .filter_map(|u| u.to_file_path().ok())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-                if paths.is_empty() {
-                    return;
-                }
-                app.state::<PendingOpen>().0.lock().unwrap().extend(paths);
-                // 起動中なら前面のウィンドウに知らせる（起動直後は画面側が take_pending_opens で受け取る）
-                if let Some(w) = focused_window(app) {
-                    let _ = w.emit_to(w.label(), "open-paths", ());
-                    let _ = w.set_focus();
-                }
+        }
+        // Finder でダブルクリック・「このアプリで開く」・Dock へのドロップ
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        tauri::RunEvent::Opened { urls } => {
+            let paths: Vec<String> = urls
+                .iter()
+                .filter_map(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            if paths.is_empty() {
+                return;
             }
-            _ => {}
-        });
+            app.state::<PendingOpen>().0.lock().unwrap().extend(paths);
+            // 起動中なら前面のウィンドウに知らせる（起動直後は画面側が take_pending_opens で受け取る）
+            if let Some(w) = focused_window(app) {
+                let _ = w.emit_to(w.label(), "open-paths", ());
+                let _ = w.set_focus();
+            }
+        }
+        _ => {}
+    });
 }

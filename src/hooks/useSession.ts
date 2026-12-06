@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { saveWindowState, StateFlags } from "@tauri-apps/plugin-window-state";
-import { cancelAppExit, exitWindowReady, registerExitListener, saveSession, type ExitRequest } from "../lib/api";
+import { cancelAppExit, exitWindowReady, registerExitListener, saveSession, type ExitEvent, type ExitRequest } from "../lib/api";
 import { leaves } from "../lib/layout";
 import { restorePane, restoreSession, saveTabState } from "../lib/session";
-import { type PaneState, type Session, emptyPane, isDirty } from "../lib/tabs";
+import { type DocTab, type PaneState, type Session, emptyPane, isDirty } from "../lib/tabs";
 import { allTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
 import { type useWorkspace } from "./useWorkspace";
+
+const draftBom = (tab: DocTab) => tab.savedBom !== undefined && tab.savedBom !== !!tab.bom ? !!tab.bom : undefined;
 
 export function useRestoreSession(
   { openFolder }: Pick<ReturnType<typeof useFolder>, "openFolder">,
@@ -51,7 +53,7 @@ export function usePersist(
   setError: (error: string) => void,
 ) {
   const [exiting, setExiting] = useState(false);
-  const exitRequest = useRef<number | null>(null);
+  const exitRequest = useRef<{ id: number; controller: AbortController } | null>(null);
   const saveTimer = useRef<number | undefined>(undefined);
   const lastWrite = useRef(Promise.resolve());
   const persist = useCallback((discardDrafts = false, requestId?: number) => {
@@ -82,9 +84,11 @@ export function usePersist(
   const schedulePersist = useCallback(() => {
     window.clearTimeout(saveTimer.current);
     if (exitRequest.current === null) {
-      saveTimer.current = window.setTimeout(() => persist().catch((e) => console.warn("save session", e)), 400);
+      saveTimer.current = window.setTimeout(() => {
+        persist().catch((e) => setError(`作業状態を保存できませんでした。 ${e}`));
+      }, 400);
     }
-  }, [persist]);
+  }, [persist, setError]);
 
   useEffect(() => {
     if (ready) schedulePersist();
@@ -92,33 +96,50 @@ export function usePersist(
   }, [ready, root, ws, activeIdx, schedulePersist]);
 
   const resume = (id: number) => {
-    if (exitRequest.current !== id) return;
+    const request = exitRequest.current;
+    if (request?.id !== id) return;
     exitRequest.current = null;
+    request.controller.abort();
     setExiting(false);
     schedulePersist();
   };
 
   const prepare = async ({ id, kind }: ExitRequest) => {
-    if (!ready || exitRequest.current !== null) return false;
-    exitRequest.current = id;
+    if (!ready) return false;
+    const previous = exitRequest.current;
+    if (previous) {
+      if (previous.id >= id) return false;
+      resume(previous.id);
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    exitRequest.current = { id, controller };
     setExiting(true);
     window.clearTimeout(saveTimer.current);
-    const dirty = allTabs(wsRef.current).filter(isDirty);
-    const choice = await confirmDirty(dirty);
-    if (choice === "cancel" || exitRequest.current !== id) return false;
-    // 確認中に別の下書きができていたら、その編集を捨てずに戻る。
-    const remaining = allTabs(wsRef.current).filter(isDirty);
-    if (!remaining.every((t) => choice === "discard" && dirty.includes(t))) {
+    const dirtyTabs = () => allTabs(wsRef.current).filter((t): t is DocTab => t.kind === "doc" && isDirty(t));
+    const dirty = dirtyTabs();
+    const drafts = new Map(dirty.map((t) => [t.id, { content: t.content, bom: draftBom(t) }]));
+    const choice = await confirmDirty(dirty, signal);
+    const canContinue = () => {
+      if (signal.aborted) return false;
+      // 監視がディスクの情報を更新しても、破棄する下書きの値が同じなら進める。
+      if (dirtyTabs().every((t) => {
+        const draft = drafts.get(t.id);
+        return choice === "discard" && draft?.content === t.content && draft.bom === draftBom(t);
+      })) return true;
       setError("確認中に未保存の変更がありました。もう一度お試しください。");
       return false;
-    }
+    };
+    if (choice === "cancel" || !canContinue()) return false;
     try {
-      // 自動保存前の下書きも、ほかのウインドウの返答を待つ間は復元できるようにする。
-      if (choice === "discard") await persist();
-      if (exitRequest.current !== id) return false;
+      // 別ウインドウの確認や更新の失敗に備え、個別ファイルに復元元を書き出す。
+      if (choice === "discard" || kind === "restart") {
+        await persist();
+        if (!canContinue()) return false;
+      }
       await persist(choice === "discard", id);
     } catch (e) {
-      if (exitRequest.current !== id) return false;
+      if (signal.aborted) return false;
       const message = `作業状態を保存できませんでした。 ${e}`;
       if (kind === "restart") {
         setError(message);
@@ -131,7 +152,7 @@ export function usePersist(
       })) return false;
     }
     await saveWindowState(StateFlags.ALL).catch(() => {});
-    return exitRequest.current === id;
+    return canContinue();
   };
 
   const handlers = useRef({ prepare, resume, setError });
@@ -139,7 +160,9 @@ export function usePersist(
   useEffect(() => {
     if (!ready) return;
     let active = true;
-    registerExitListener(async (event) => {
+    let retryTimer: number | undefined;
+    let retryDelay = 1000;
+    const onMessage = async (event: ExitEvent) => {
       if (!active) return;
       if (event.type === "resume") {
         handlers.current.resume(event.id);
@@ -153,11 +176,14 @@ export function usePersist(
       try {
         approved = await handlers.current.prepare(event);
       } catch (e) {
+        if (!active || exitRequest.current?.id !== event.id) return;
         handlers.current.setError(`終了の確認に失敗しました。 ${e}`);
       }
+      if (!active || exitRequest.current?.id !== event.id) return;
       try {
         await exitWindowReady(event.id, approved);
       } catch (e) {
+        if (!active || exitRequest.current?.id !== event.id) return;
         approved = false;
         try {
           await cancelAppExit(event.id);
@@ -167,8 +193,20 @@ export function usePersist(
         }
       }
       if (!approved) handlers.current.resume(event.id);
-    }).catch((e) => handlers.current.setError(`終了の確認を準備できませんでした。 ${e}`));
-    return () => { active = false; };
+    };
+    const register = () => {
+      registerExitListener(onMessage).catch((e) => {
+        if (!active) return;
+        if (retryTimer === undefined) handlers.current.setError(`終了の確認を準備できませんでした。 ${e}`);
+        retryTimer = window.setTimeout(register, retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 30_000);
+      });
+    };
+    register();
+    return () => {
+      active = false;
+      window.clearTimeout(retryTimer);
+    };
   }, [ready]);
 
   useEffect(() => {

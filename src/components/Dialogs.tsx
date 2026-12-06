@@ -10,21 +10,30 @@ type Ask = { message: string; detail?: string; resolve: (c: UnsavedChoice) => vo
  */
 export function useUnsavedDialog() {
   const [state, setState] = useState<Ask | null>(null);
-  const pending = useRef(false);
+  const pending = useRef<Ask | null>(null);
   const ask = useCallback(
-    (message: string, detail?: string) => {
-      if (pending.current) return Promise.resolve<UnsavedChoice>("cancel");
-      pending.current = true;
-      return new Promise<UnsavedChoice>((resolve) => setState({ message, detail, resolve }));
+    (message: string, detail?: string, signal?: AbortSignal) => {
+      if (pending.current || signal?.aborted) return Promise.resolve<UnsavedChoice>("cancel");
+      return new Promise<UnsavedChoice>((resolve) => {
+        const abort = () => prompt.resolve("cancel");
+        const prompt: Ask = {
+          message, detail,
+          resolve: (choice) => {
+            if (pending.current !== prompt) return;
+            signal?.removeEventListener("abort", abort);
+            pending.current = null;
+            setState(null);
+            resolve(choice);
+          },
+        };
+        pending.current = prompt;
+        signal?.addEventListener("abort", abort, { once: true });
+        setState(prompt);
+      });
     },
     [],
   );
-  const finish = (c: UnsavedChoice) => {
-    pending.current = false;
-    state?.resolve(c);
-    setState(null);
-  };
-  const dialog = state ? <UnsavedDialog message={state.message} detail={state.detail} onChoose={finish} /> : null;
+  const dialog = state ? <UnsavedDialog message={state.message} detail={state.detail} onChoose={state.resolve} /> : null;
   return { ask, dialog };
 }
 

@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpCircle } from "lucide-react";
-import { cancelAppExit, prepareAppExit } from "../lib/api";
+import { cancelAppExit, prepareAppExit, relaunchAfterUpdate } from "../lib/api";
 import { renderMarkdown } from "../lib/markdown";
 import { useSettings } from "../lib/settings";
 
@@ -83,7 +82,7 @@ export default function UpdateButton() {
   const install = async () => {
     setError(null);
     setProgress(0);
-    let prepared = false;
+    let requestId: number | null = null;
     try {
       let total = 0;
       let done = 0;
@@ -94,17 +93,17 @@ export default function UpdateButton() {
           if (total) setProgress(Math.round((done / total) * 100));
         }
       });
-      prepared = await prepareAppExit(true);
-      if (!prepared) {
+      requestId = await prepareAppExit(update.version);
+      if (requestId === null) {
         setProgress(null);
         return;
       }
       await update.install();
-      await relaunch();
+      await relaunchAfterUpdate(requestId);
     } catch (e) {
       setProgress(null);
       setError(String(e));
-      if (prepared) await cancelAppExit().catch((err) => setError(String(err)));
+      if (requestId !== null) await cancelAppExit(requestId).catch((err) => setError(String(err)));
     }
   };
 

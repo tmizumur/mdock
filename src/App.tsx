@@ -66,7 +66,7 @@ export default function App() {
   const { commands, menu, setMenu, openTabMenu, printPane } = paneActions;
   const closeSearch = useCallback(() => setSearchOpen(false), []);
   const toggleSearch = () => setSearchOpen((open) => !open);
-  const quit = () => prepareAppExit(false).catch((e) => setError(`終了の確認に失敗しました。 ${e}`));
+  const quit = () => prepareAppExit().catch((e) => setError(`終了の確認に失敗しました。 ${e}`));
   const actions = useMenuActions(workspace, pickFiles, pickFolder, printPane, setSettingsOpen, toggleSearch, quit, () => exitRequest.current !== null);
   useShortcuts(workspace, paneActions, actions, updateSettings, setSettingsOpen, setError);
 

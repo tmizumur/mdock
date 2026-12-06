@@ -36,6 +36,8 @@ pub(crate) struct FileError {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
 }
 
 impl FileError {
@@ -44,6 +46,7 @@ impl FileError {
             code,
             message: message.into(),
             size: None,
+            parent: None,
         }
     }
 
@@ -261,6 +264,34 @@ pub(crate) fn write(
     bom: bool,
     expected: Option<ExpectedFile>,
 ) -> Result<DiskStamp, FileError> {
+    write_at(path, text, encoding, bom, expected, None)
+}
+
+pub(crate) fn write_recreating_parent(
+    path: &Path,
+    text: &str,
+    encoding: Option<&str>,
+    bom: bool,
+    parent: &Path,
+) -> Result<DiskStamp, FileError> {
+    write_at(
+        path,
+        text,
+        encoding,
+        bom,
+        Some(ExpectedFile::Missing),
+        Some(parent),
+    )
+}
+
+fn write_at(
+    path: &Path,
+    text: &str,
+    encoding: Option<&str>,
+    bom: bool,
+    expected: Option<ExpectedFile>,
+    confirmed_parent: Option<&Path>,
+) -> Result<DiskStamp, FileError> {
     let encoding = match encoding {
         Some(name) => Encoding::for_label_no_replacement(name.as_bytes()).ok_or_else(|| {
             FileError::new("other", format!("未対応の文字コードです（{name}）。"))
@@ -311,6 +342,12 @@ pub(crate) fn write(
     }
 
     let target = resolve_save_target(path)?;
+    if let Some(confirmed) = confirmed_parent {
+        if save_parent(&target) != confirmed {
+            return Err(changed_on_disk());
+        }
+        fs::create_dir_all(confirmed)?;
+    }
     replace_with(&target, &bytes, expected, File::write_all)
 }
 
@@ -339,6 +376,13 @@ fn resolve_save_target(path: &Path) -> Result<PathBuf, FileError> {
         target = target.with_file_name(link);
     }
     Err(FileError::other("シンボリックリンクが多すぎます。"))
+}
+
+fn save_parent(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 struct SaveTemp {
@@ -440,6 +484,16 @@ fn replace_with(
             let (_, original_file) = original.expect("original");
             return overwrite(original_file, bytes, write);
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && original.is_none() => {
+            let parent = save_parent(target);
+            if fs::metadata(parent).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                let mut error =
+                    FileError::new("missing_parent", "保存先のフォルダが見つかりません。");
+                error.parent = parent.to_str().map(str::to_owned);
+                return Err(error);
+            }
+            return Err(error.into());
+        }
         Err(error) => return Err(error.into()),
     };
     if let Some((_, original_file)) = &original {
@@ -481,11 +535,7 @@ fn replace_with(
         temp.keep = true;
     }
     drop(temp);
-    let parent = target
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _ = File::open(parent).and_then(|dir| dir.sync_all());
+    let _ = File::open(save_parent(target)).and_then(|dir| dir.sync_all());
     Ok(stamp)
 }
 
@@ -761,6 +811,28 @@ pub(crate) mod tests {
         write(&path, "draft", None, false, missing).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"draft");
         assert_no_save_temps(&dir.0);
+    }
+
+    #[test]
+    fn recreating_a_missing_parent_requires_confirmation_and_an_absent_file() {
+        let dir = TempDir::new();
+        let parent = dir.0.join("moved").join("notes");
+        let path = parent.join("restored.md");
+        let error = write(&path, "draft", None, false, Some(ExpectedFile::Missing)).unwrap_err();
+        assert_eq!(error.code, "missing_parent");
+        assert_eq!(error.parent.as_deref(), parent.to_str());
+        assert!(!parent.exists());
+
+        assert!(write_recreating_parent(&path, "draft", None, false, &dir.0).is_err());
+        assert!(!parent.exists());
+        write_recreating_parent(&path, "draft", None, false, &parent).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "draft");
+
+        fs::write(&path, "created externally").unwrap();
+        let error = write_recreating_parent(&path, "draft", None, false, &parent).unwrap_err();
+        assert_eq!(error.code, "changed_on_disk");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "created externally");
+        assert_no_save_temps(&parent);
     }
 
     #[cfg(unix)]
