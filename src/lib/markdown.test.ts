@@ -46,6 +46,13 @@ describe("Markdown の描画", () => {
     ]);
   });
 
+  it("入れ子の見出しもプレビューと編集で同じ名前と行番号を持つ", () => {
+    const src = "本文\n\n> ## ![図](image.png)";
+    const heading = render(src).querySelector("h2")!;
+    expect(heading.dataset.headingName).toBe(markdownHeadings(src)[0].text);
+    expect(heading.dataset.headingLine).toBe(String(markdownHeadings(src)[0].line));
+  });
+
   it("相対画像を Markdown ファイルの位置から解決する", () => {
     mockConvertFileSrc("macos");
     const src = "![猫](../images/猫%20photo.png?size=2#preview)\n\n![外部](https://example.com/image.png)";

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { type Entry, type TextInfo, norm, readDirs, readTextResult, readTree, statPaths, watchFiles } from "../lib/api";
 import { type FsChange, FILES_CHANGED, changeMatcher, dirsToReread, indexTree, irrelevantForTree, isMoveMatch, matchedAncestor, pathKey, sameEntries, spliceTree } from "../lib/liveReload";
-import { type DocTab, type Tab, isDirty, receiveDiffText, receiveDocText } from "../lib/tabs";
+import { type DocTab, type Tab, isDirty, receiveDiffText, receiveDocText, sameDocDiskState } from "../lib/tabs";
 import { allTabs, filesOf, mapTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
 import { type useWorkspace } from "./useWorkspace";
@@ -13,8 +13,6 @@ export function useLiveReload(
   { root, rootRef, treeRef, setTree, folderLoadRef }: Pick<ReturnType<typeof useFolder>, "root" | "rootRef" | "treeRef" | "setTree" | "folderLoadRef">,
   { ws, wsRef, apply }: Pick<ReturnType<typeof useWorkspace>, "ws" | "wsRef" | "apply">,
 ) {
-  const [watchedFiles, setWatchedFiles] = useState("");
-
   /** パスごとの読み込みの世代（後から始めた読み込みの結果を優先し、古い結果で上書きしない） */
   const readGen = useRef(new Map<string, number>());
 
@@ -107,11 +105,7 @@ export function useLiveReload(
             }
             return next;
           }
-          if (prior.kind !== "doc" || prior.path !== t.path || prior.saved !== t.saved ||
-              prior.readError !== t.readError || prior.external !== t.external ||
-              prior.externalReadError !== t.externalReadError || prior.encoding !== t.encoding ||
-              prior.bom !== t.bom || prior.savedBom !== t.savedBom || prior.diskStamp !== t.diskStamp ||
-              prior.lossy !== t.lossy) return t;
+          if (prior.kind !== "doc" || !sameDocDiskState(prior, t)) return t;
           const result = resultFor(t.path);
           const force = forced.has(t.path) || undefined;
           if (!result) return t;
@@ -207,12 +201,7 @@ export function useLiveReload(
   const watchKey = filesOf(ws).sort().join("\n");
   useEffect(() => {
     if (!ready) return;
-    let current = true;
-    watchFiles(watchKey ? watchKey.split("\n") : []).then(
-      () => { if (current) setWatchedFiles(watchKey); },
-      () => { if (current) setWatchedFiles(""); },
-    );
-    return () => { current = false; };
+    void watchFiles(watchKey ? watchKey.split("\n") : []).catch(() => {});
   }, [watchKey, ready, root]);
 
   // 取りこぼし対策: ウィンドウに戻ってきたら、開いているファイル（更新時刻とサイズ）とツリーを確かめ直す
@@ -254,5 +243,5 @@ export function useLiveReload(
   }, [ready, folderLoadRef, reloadTabs, refreshTreeFor, wsRef]);
 
   const refreshTree = () => refreshTreeFor({ paths: [], rescan: true });
-  return { watchKey, watchedFiles, refreshTree };
+  return { refreshTree };
 }

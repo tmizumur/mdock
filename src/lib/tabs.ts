@@ -54,10 +54,19 @@ export type DiffTab = {
   right: string;
   leftText: string;
   rightText: string;
+  expanded?: number[];
   reads?: Partial<Record<DiffSide, DiffRead>>;
 };
 
 export type Tab = DocTab | DiffTab;
+
+/** 読み込みの途中で保存や別の再読み込みが反映されたかを判定する。 */
+export function sameDocDiskState(a: DocTab, b: DocTab): boolean {
+  return a.path === b.path && a.saved === b.saved && a.diskStamp === b.diskStamp &&
+    a.readError === b.readError && a.external === b.external && a.externalReadError === b.externalReadError &&
+    a.encoding === b.encoding && a.bom === b.bom && a.savedBom === b.savedBom &&
+    a.lossy === b.lossy && a.force === b.force && a.deleted === b.deleted;
+}
 
 /** ディスクから読み直した内容を、未保存の変更を残しながら反映する。 */
 export function receiveDocText(tab: DocTab, info: TextInfo, force = tab.force): DocTab {
@@ -92,6 +101,7 @@ export function receiveDiffText(tab: DiffTab, side: DiffSide, result: TextReadRe
   return {
     ...tab,
     [key]: result.info?.text ?? tab[key],
+    ...(result.info && tab[key] !== result.info.text ? { expanded: undefined } : {}),
     reads: { ...tab.reads, [side]: { force, error: result.error } },
   };
 }
@@ -143,7 +153,7 @@ export type SavedTab =
       /** BOM を編集したときのディスク上の BOM の有無 */
       savedBom?: boolean;
     }
-  | { kind: "diff"; left: string; right: string; scroll: number; force?: Partial<Record<DiffSide, boolean>> };
+  | { kind: "diff"; left: string; right: string; scroll: number; expanded?: number[]; force?: Partial<Record<DiffSide, boolean>> };
 
 export type SavedPane = { tabs: SavedTab[]; active: number };
 

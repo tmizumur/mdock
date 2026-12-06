@@ -4,11 +4,12 @@ use ignore::{WalkBuilder, WalkState};
 use regex::RegexBuilder;
 use serde::Serialize;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const SNIFF_BYTES: u64 = 8 * 1024;
@@ -113,17 +114,39 @@ fn snippet(
     }
 }
 
+struct ChangedPaths {
+    targets: HashSet<PathBuf>,
+    parents: HashSet<PathBuf>,
+}
+
+impl ChangedPaths {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        let parents = paths
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+            .collect();
+        Self {
+            targets: paths.into_iter().collect(),
+            parents,
+        }
+    }
+
+    fn includes(&self, path: &Path, is_dir: bool) -> bool {
+        (is_dir && self.parents.contains(path))
+            || path.ancestors().any(|p| self.targets.contains(p))
+    }
+}
+
 pub(crate) fn search(
     root: &Path,
     query: &str,
     case_sensitive: bool,
     regex: bool,
     limit: usize,
-    generation: &AtomicU64,
-    current: u64,
+    paths: Option<Vec<PathBuf>>,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> Result<SearchResults, String> {
-    let cancelled = || generation.load(Ordering::Relaxed) != current;
-    if query.is_empty() || cancelled() {
+    if query.is_empty() || paths.as_ref().is_some_and(Vec::is_empty) || cancelled() {
         return Ok(SearchResults::default());
     }
     let pattern = if regex {
@@ -140,22 +163,27 @@ pub(crate) fn search(
     let files = Mutex::new(Vec::new());
     let count = AtomicUsize::new(0);
     let truncated = AtomicBool::new(limit == 0);
+    let cancelled = &cancelled;
     let stopped = || cancelled() || truncated.load(Ordering::Relaxed);
+    let changed = paths.map(ChangedPaths::new);
     WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .follow_links(false)
         .max_filesize(Some(MAX_BYTES))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            // ルートから辿り、部分検索でも全体検索と同じ除外ルールを使う。
             entry.depth() == 0
                 || (!text_file::is_save_temp(entry.file_name())
-                    && !entry.file_type().is_some_and(|kind| {
-                        kind.is_dir()
-                            && entry
-                                .file_name()
-                                .to_str()
-                                .is_some_and(|name| SKIP_DIRS.contains(&name))
-                    }))
+                    && !(is_dir
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| SKIP_DIRS.contains(&name)))
+                    && changed
+                        .as_ref()
+                        .is_none_or(|paths| paths.includes(entry.path(), is_dir)))
         })
         .build_parallel()
         .run(|| {
@@ -258,15 +286,7 @@ mod tests {
         regex: bool,
         limit: usize,
     ) -> Result<SearchResults, String> {
-        search(
-            root,
-            query,
-            case_sensitive,
-            regex,
-            limit,
-            &AtomicU64::new(1),
-            1,
-        )
+        search(root, query, case_sensitive, regex, limit, None, || false)
     }
 
     #[test]
@@ -344,11 +364,46 @@ mod tests {
         assert!(exact.truncated);
         assert!(!run(&dir.0, "hit", true, false, 21).unwrap().truncated);
         assert!(
-            search(&dir.0, "hit", true, false, 20, &AtomicU64::new(2), 1)
+            search(&dir.0, "hit", true, false, 20, None, || true)
                 .unwrap()
                 .files
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn searches_only_changed_paths_with_the_workspace_ignore_rules() {
+        let dir = TempDir::new();
+        let root = &dir.0;
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::create_dir(root.join("moved")).unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            "/docs/ignore.md\n/moved/ignore.md\n",
+        )
+        .unwrap();
+        for path in [
+            "docs/old.md",
+            "docs/edited.md",
+            "docs/ignore.md",
+            "moved/new.md",
+            "moved/ignore.md",
+        ] {
+            fs::write(root.join(path), "前の行\nhit").unwrap();
+        }
+        let paths = [
+            "docs/edited.md",
+            "docs/ignore.md",
+            "docs/deleted.md",
+            "moved",
+        ]
+        .map(|path| root.join(path))
+        .to_vec();
+        let result = search(root, "hit", true, false, 5000, Some(paths), || false).unwrap();
+        assert_eq!(result.count, 2);
+        assert_eq!(result.files[0].relative_path, "docs/edited.md");
+        assert_eq!(result.files[1].relative_path, "moved/new.md");
+        assert_eq!(result.files[0].matches[0].line, 1);
     }
 
     #[test]

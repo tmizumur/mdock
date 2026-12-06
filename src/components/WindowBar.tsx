@@ -86,7 +86,7 @@ export default function WindowBar({ root, branch, error, layout, sidebarOpen, re
       <div className="popover-anchor folder-picker" ref={folderMenu}>
         <button className="icon-btn folder-button" ref={folderButton} aria-expanded={folderOpen}
           onClick={() => setRecent(folderOpen ? null : readRecentFolders().filter((dir) => norm(dir) !== norm(root ?? "")))}
-          title={root ?? "フォルダを開く (⌘O)"}>
+          title={root ?? "フォルダを開く (⌘⇧O)"}>
           <span>{root ? folderName(root) : "フォルダを開く"}</span>
           <ChevronDown size={13} />
         </button>

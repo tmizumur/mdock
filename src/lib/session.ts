@@ -5,7 +5,10 @@ export function saveTabState(t: Tab, scroll: number): SavedTab {
   if (t.kind === "diff") {
     const left = t.reads?.left?.force;
     const right = t.reads?.right?.force;
-    return { kind: "diff", left: t.left, right: t.right, scroll, force: left || right ? { left, right } : undefined };
+    return {
+      kind: "diff", left: t.left, right: t.right, scroll, force: left || right ? { left, right } : undefined,
+      ...(t.expanded?.length ? { expanded: t.expanded } : {}),
+    };
   }
   return {
     path: t.path,
@@ -39,7 +42,9 @@ async function restoreTab(t: SavedTab, scrolls: Map<string, number>): Promise<Ta
     const rightForce = t.force?.right === true ? true : undefined;
     const [left, right] = await Promise.all([readTextResult(t.left, leftForce), readTextResult(t.right, rightForce)]);
     const tab: DiffTab = { id, kind: "diff", left: t.left, right: t.right, leftText: "", rightText: "" };
-    return receiveDiffText(receiveDiffText(tab, "left", left, leftForce), "right", right, rightForce);
+    const loaded = receiveDiffText(receiveDiffText(tab, "left", left, leftForce), "right", right, rightForce);
+    const expanded = Array.isArray(t.expanded) ? t.expanded.filter((id) => Number.isSafeInteger(id) && id >= 0) : [];
+    return expanded.length ? { ...loaded, expanded } : loaded;
   }
   if (!t || t.kind === "diff" || typeof t.path !== "string") return null;
   scrolls.set(id, t.scroll ?? 0);

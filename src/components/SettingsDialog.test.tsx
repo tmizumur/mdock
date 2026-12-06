@@ -31,7 +31,7 @@ async function withSettingsDialog(check: (container: HTMLDivElement) => void) {
   }
 }
 
-it("設定のショートカット一覧にタブとウインドウを閉じるキーを表示する", async () => {
+it("設定にファイルとフォルダを開くキー、タブとウインドウを閉じるキーを表示する", async () => {
   await withSettingsDialog((container) => {
     const shortcuts = [...container.querySelectorAll("nav button")]
       .find((button) => button.textContent === "ショートカット");
@@ -42,6 +42,8 @@ it("設定のショートカット一覧にタブとウインドウを閉じる�
       label.nextElementSibling?.querySelector("kbd")?.textContent,
       label.textContent,
     ]);
+    expect(rows).toContainEqual(["⌘ O", "ファイルを開く"]);
+    expect(rows).toContainEqual(["⌘ ⇧ O", "フォルダを開く"]);
     expect(rows).toContainEqual(["⌘ W", "タブを閉じる（タブがなければウインドウを閉じる）"]);
     expect(rows).toContainEqual(["⌘ ⇧ W", "ウインドウを閉じる"]);
   });

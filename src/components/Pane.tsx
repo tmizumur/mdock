@@ -31,6 +31,7 @@ type Props = {
   /** タブごとのスクロール位置 */
   scrollOf: (tabId: string) => number;
   onScroll: (tabId: string, top: number) => void;
+  onDiffExpand: (tabId: string, expanded: number[]) => void;
   onPreviewScroll: (tabId: string, top: number) => void;
   onFocus: () => void;
   onActivateTab: (i: number) => void;
@@ -203,7 +204,8 @@ export default function Pane(props: Props) {
       ) : tab.kind === "diff" ? (
         <div className="pane-main">
           <div className="pane-body" key={tab.id}>
-            <DiffView tab={tab} />
+            <DiffView tab={tab} initialScroll={scrollOf(tab.id)} onScroll={(top) => onScroll(tab.id, top)}
+              onExpand={(expanded) => props.onDiffExpand(tab.id, expanded)} />
           </div>
         </div>
       ) : tab.mode === "view" ? (

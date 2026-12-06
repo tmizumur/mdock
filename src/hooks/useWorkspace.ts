@@ -6,10 +6,10 @@ import { type UnsavedChoice, type useUnsavedDialog } from "../components/Dialogs
 import { type DiskStamp, parseFileError, readTextResult, writeText } from "../lib/api";
 import { type DragItem, type DropTarget, setDropHandler, setTabCountReader } from "../lib/dnd";
 import { type PresetLayout, type Side, PRESET_COUNT, leaves, newNodeId, setSizes, splitLeaf } from "../lib/layout";
-import type { SearchLocation } from "../lib/folderSearch";
+import { locateSearchMatch, type SearchLocation } from "../lib/folderSearch";
 import { type NavLocation, type NavState, emptyNav, goBack, goForward, recordNav } from "../lib/navHistory";
 import { createOpenRequests } from "../lib/openRequests";
-import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, activeTab, emptyPane, isDirty, isPreview, newId, pinTab, receiveDiffText, receiveDocText, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
+import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, activeTab, emptyPane, isDirty, isPreview, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
 import { type Workspace, activeAfterRemove, allTabs, cloneTab, closeTabIn, dropIfEmpty, mapPanes, mapTabs, newPaneId, resetLayoutIn, toggleSplitIn } from "../lib/workspace";
 
 type TreeClick = { path: string; pin: boolean; tabId?: string };
@@ -128,20 +128,24 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
       const anchor = opts.anchor ? { id: opts.anchor, nonce: Date.now() } : undefined;
       const line = opts.line ? { ...opts.line, nonce: ++lineNonce.current } : undefined;
       const scrollTo = opts.restore && { top: opts.restore.target.scroll, nonce: ++scrollNonce.current };
-      const withScroll = (t: DocTab): DocTab => {
-        if (!scrollTo) return t;
-        if (t.mode === "view") scrolls.current.set(t.id, scrollTo.top);
-        if (t.mode === "split") previewScrolls.current.set(t.id, scrollTo.top);
-        return { ...t, scrollTo: t.mode === "edit" ? undefined : scrollTo };
+      let searchError: string | null = null;
+      const atLocation = (t: DocTab): DocTab => {
+        const match = line && !t.readError && !searchError ? locateSearchMatch(t.content, line, t.external?.text ?? t.saved) : undefined;
+        if (line && !t.readError && !match) searchError ??= "一致箇所が見つかりませんでした。";
+        if (scrollTo) {
+          if (t.mode === "view") scrolls.current.set(t.id, scrollTo.top);
+          if (t.mode === "split") previewScrolls.current.set(t.id, scrollTo.top);
+        }
+        return { ...t, anchor, line: match, scrollTo: t.mode === "edit" ? undefined : scrollTo };
       };
-      const withLocation = (p: PaneState, k: number) => {
+      const withLocation = (p: PaneState, k: number, reloaded?: DocTab) => {
         if (click) click.tabId = p.tabs[k].id;
         return {
           ...p, active: k,
           tabs: anchor || line || scrollTo || click?.pin
             ? p.tabs.map((t, i) => {
               if (i !== k || t.kind !== "doc") return t;
-              const tab = anchor || line || scrollTo ? withScroll({ ...t, anchor, line, scrollTo: undefined }) : t;
+              const tab = anchor || line || scrollTo ? atLocation(reloaded ?? t) : t;
               return click?.pin ? pinTab(tab) : tab;
             })
             : p.tabs,
@@ -159,7 +163,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
         const { info, error } = await readTextResult(path);
         const text = info?.text ?? "";
         return {
-          id: newId(), kind: "doc", path, content: text, saved: text, mode: "view", anchor, line,
+          id: newId(), kind: "doc", path, content: text, saved: text, mode: "view",
           ...(info ? textFormat(info) : { readError: error }),
         };
       };
@@ -175,8 +179,8 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
       if (opts.split) {
         const tab = await read();
         if (requestStatus() !== "latest" || !wsRef.current.panes[id]) return;
-        splitWith(id, opts.split, [withPreview(tab)]);
-        setError(null);
+        splitWith(id, opts.split, [withPreview(atLocation(tab))]);
+        setError(searchError);
         return;
       }
       const pane = wsRef.current.panes[id];
@@ -195,7 +199,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
         updatePane(id, (p) => {
           const k = has(p);
           if (k >= 0) return latest ? withLocation(p, k) : p;
-          const tab = withPreview(withScroll(loaded));
+          const tab = withPreview(atLocation(loaded));
           const cur = p.tabs[p.active];
           const replace = asPreview() ? p.tabs.findIndex(isPreview)
             : !insert && cur?.kind === "doc" && cur.id === previous && !isDirty(cur) ? p.active : -1;
@@ -209,16 +213,31 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
           return { tabs: [...p.tabs.slice(0, at), tab, ...p.tabs.slice(at)], active };
         });
         if (!latest) return;
+      } else if (line) {
+        // 検索の更新がタブの監視による再読み込みより先に終わることがある。
+        const before = pane.tabs[k];
+        if (before.kind !== "doc") return;
+        const { info, error } = await readTextResult(path, before.force);
+        const current = wsRef.current.panes[id];
+        if (requestStatus() !== "latest" || !current) return;
+        const index = current.tabs.findIndex((t) => t.id === before.id);
+        const tab = current.tabs[index];
+        if (tab?.kind !== "doc" || tab.path !== path) return;
+        const unchanged = sameDocDiskState(before, tab);
+        if (unchanged && error) searchError = error.message;
+        const reloaded = unchanged && info ? receiveDocText(tab, info) : tab;
+        from = navLocation(id);
+        updatePane(id, (p) => withLocation(p, index, reloaded));
       } else {
         updatePane(id, (p) => withLocation(p, k));
       }
       if (opts.restore) {
         nav.current.set(id, opts.restore.state);
-      } else if (from && (from.tabId !== activeTab(wsRef.current.panes[id])?.id || anchor || line)) {
+      } else if (from && (from.tabId !== activeTab(wsRef.current.panes[id])?.id || anchor || (line && !searchError))) {
         nav.current.set(id, recordNav(nav.current.get(id) ?? emptyNav(), from));
       }
       focusPane(id);
-      setError(null);
+      setError(searchError);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [focusPane, openRequests],
