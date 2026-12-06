@@ -43,6 +43,8 @@ export function parseFileError(error: unknown): FileError {
 export const readTree = (root: string, maxDepth?: number) => invoke<Entry[]>("read_tree", { root, maxDepth });
 export const readTextInfo = (path: string, force = false) => invoke<TextInfo>("read_text", { path, force });
 export const readText = async (path: string) => (await readTextInfo(path)).text;
+export const readCommitComparison = (path: string, force = false) =>
+  invoke<{ committed: string; current: string }>("read_commit_comparison", { path, force });
 export const writeText = (path: string, content: string, format: TextFormat = {}, expected?: DiskStamp | "missing", recreateParent?: string) =>
   invoke<DiskStamp>("write_text", { path, content, ...format, expected, recreateParent });
 
@@ -88,6 +90,10 @@ export const loadSession = () => invoke<string | null>("load_session");
 export const saveSession = (json: string, requestId?: number) => invoke<void>("save_session", { json, requestId });
 export const loadSettings = () => invoke<string | null>("load_settings");
 export const saveSettings = (json: string) => invoke<void>("save_settings", { json });
+export type ReadVersionWrite = { previous: string | null; status: "stored" | "too_large" | "write_failed"; notice?: string };
+export const loadReadVersion = (path: string) => invoke<string | null>("load_read_version", { path });
+export const rememberReadVersion = (path: string, text: string, viewedAt: number) =>
+  invoke<ReadVersionWrite>("remember_read_version", { path, text, viewedAt });
 
 /** URL エンコードされている可能性のあるパスを戻す（壊れた % はそのまま） */
 export function safeDecode(s: string): string {

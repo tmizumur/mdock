@@ -57,6 +57,7 @@ it.each(modes)("%s のとき、現在の表示モードを示し、別のモー�
       onMode={onMode}
       onSave={noop}
       onRetryRead={noop}
+      onCompareExternal={noop}
       onReloadExternal={noop}
       onKeepMine={noop}
       onOpenLink={noop}

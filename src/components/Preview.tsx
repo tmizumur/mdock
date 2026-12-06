@@ -20,6 +20,7 @@ import type { SearchLocation } from "../lib/folderSearch";
 import { classifyLink, localLinkAction } from "../lib/links";
 import { BEFORE_JUMP } from "../lib/navHistory";
 import { FILES_CHANGED, pathKey } from "../lib/liveReload";
+import { capturePreviewAnchor, changedPreviewBlocks, lineAfterChanges, previewLineChanges, restorePreviewAnchor, type PreviewAnchor, type PreviewUpdate } from "../lib/previewChanges";
 import { useSettings } from "../lib/settings";
 import Lightbox, { type LightboxMedia } from "./Lightbox";
 
@@ -49,12 +50,18 @@ type Props = {
   eager?: boolean;
   /** 前回のスクロール位置へ戻すため、初回はまとめて描く */
   eagerOnMount?: boolean;
+  liveUpdate?: PreviewUpdate;
+  followTail?: boolean;
+  onLiveScroll?: (top: number) => void;
 };
 
 /** これより長い文書は、見える先頭から少しずつ描く（固まらないように） */
 const PROGRESSIVE_MIN = 100_000;
 /** 1回にまとめて描く時間の目安（ms）。これを超えたら次のフレームへ */
 const SLICE_MS = 12;
+const LAYOUT_SETTLE_MS = 500;
+
+type ReadingPosition = { anchor: PreviewAnchor | null; top?: number; until?: number };
 
 /**
  * 入力のたびに描き直さないよう、少し待ってから反映する。
@@ -175,7 +182,7 @@ function lightboxMedia(image: HTMLImageElement | SVGSVGElement, animations: bool
 }
 
 /** Markdown のプレビュー。再描画してもスクロール位置は保たれる。 */
-function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScrolled, line, find, onFindResult, onRendered, immediate = false, eager = false, eagerOnMount = false }: Props) {
+function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScrolled, line, find, onFindResult, onRendered, immediate = false, eager = false, eagerOnMount = false, liveUpdate, followTail = false, onLiveScroll }: Props) {
   const ref = useRef<HTMLElement>(null);
   const lastAnchorNonce = useRef<number>(undefined);
   const { settings } = useSettings();
@@ -197,12 +204,41 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
   const chunks = useMemo(() => markdownChunks(source, path), [source, path, mathOn]);
   /** 全部の塊を DOM に入れ終えるたびに増える（見出しへの移動などはこれを待つ） */
   const [rendered, setRendered] = useState(0);
-  const dom = useRef<{ els: HTMLElement[]; keys: string[]; complete: boolean; finishAll: () => void }>({
+  const dom = useRef<{
+    els: HTMLElement[];
+    keys: string[];
+    complete: boolean;
+    finishAll: () => void;
+    source?: string;
+    path?: string;
+    update?: PreviewUpdate;
+    position?: ReadingPosition;
+  }>({
     els: [], keys: [], complete: true, finishAll: () => {},
   });
   const eagerOnMountRef = useRef(eagerOnMount);
   const onRenderedRef = useRef(onRendered);
   onRenderedRef.current = onRendered;
+  const onLiveScrollRef = useRef(onLiveScroll);
+  onLiveScrollRef.current = onLiveScroll;
+
+  const restoreReadingPosition = useCallback((drawing = false) => {
+    const state = dom.current;
+    const position = state.position;
+    const root = ref.current;
+    const sc = scroller.current;
+    if (!position || !root || !sc) return;
+    if ((position.until !== undefined && Date.now() > position.until) ||
+      (!drawing && state.complete && position.top !== undefined && Math.abs(sc.scrollTop - position.top) > 1)) {
+      state.position = undefined;
+      return;
+    }
+    if (position.anchor === null) sc.scrollTop = sc.scrollHeight;
+    else if (!restorePreviewAnchor(root, sc, position.anchor, state.complete)) return;
+    if (position.top === sc.scrollTop) return;
+    position.top = sc.scrollTop;
+    onLiveScrollRef.current?.(sc.scrollTop);
+  }, [scroller]);
 
   // 描画後: 生 HTML の相対パス画像を直し、コード・図は見えたときに描く
   const io = useRef<IntersectionObserver | null>(null);
@@ -217,6 +253,7 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
           const done = isMermaid ? renderMermaidBlock(el) : highlightBlock(el);
           done.then(() => {
             if (isMermaid) prepareLightboxTriggers(el);
+            restoreReadingPosition();
             setDomVersion((v) => v + 1);
             onRenderedRef.current?.();
           });
@@ -227,8 +264,16 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     );
     io.current = observer;
     const root = ref.current;
+    const sc = scroller.current ?? root?.closest(".pane-body");
+    const onInteraction = () => { dom.current.position = undefined; };
+    sc?.addEventListener("wheel", onInteraction, { passive: true });
+    sc?.addEventListener("pointerdown", onInteraction);
+    sc?.addEventListener("keydown", onInteraction);
     // 画像が読み込まれると高さが変わる
-    const onLoad = () => onRenderedRef.current?.();
+    const onLoad = () => {
+      restoreReadingPosition();
+      onRenderedRef.current?.();
+    };
     root?.addEventListener("load", onLoad, true);
     const refreshImages = () => {
       if (!root) return;
@@ -247,10 +292,13 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     return () => {
       observer.disconnect();
       io.current = null;
+      sc?.removeEventListener("wheel", onInteraction);
+      sc?.removeEventListener("pointerdown", onInteraction);
+      sc?.removeEventListener("keydown", onInteraction);
       root?.removeEventListener("load", onLoad, true);
       imageRefreshers.delete(refreshImages);
     };
-  }, [scroller]);
+  }, [scroller, restoreReadingPosition]);
 
   /** DOM に入れた塊の後始末（画像のパス、拡大表示、コード・図の遅延描画） */
   const setupChunk = (el: HTMLElement) => {
@@ -273,6 +321,29 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     const root = ref.current;
     if (!root) return;
     const state = dom.current;
+    const sc = scroller.current;
+    if (state.position?.until !== undefined && sc && (Date.now() > state.position.until ||
+      (state.position.top !== undefined && Math.abs(sc.scrollTop - state.position.top) > 1))) {
+      state.position = undefined;
+    }
+    if (state.source !== source || state.path !== path) {
+      const last = !state.complete ? state.position : undefined;
+      state.position = undefined;
+      if (sc && state.source !== undefined && state.path === path && liveUpdate && state.update !== liveUpdate) {
+        const atBottom = state.complete && followTail && sc.scrollTop > 0 && sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 8;
+        if (last?.anchor === null || atBottom) state.position = { anchor: null };
+        else {
+          const at = last?.anchor ?? capturePreviewAnchor(root, sc);
+          if (at) {
+            const changes = previewLineChanges(state.source, source);
+            state.position = { anchor: { ...at, line: lineAfterChanges(at.line, changes) } };
+          }
+        }
+      }
+    }
+    state.source = source;
+    state.path = path;
+    state.update = liveUpdate;
     // 前と同じ塊はそのまま。最初に違う塊から後ろを入れ替える
     let from = 0;
     while (from < state.keys.length && from < chunks.length && state.keys[from] === chunks[from].key) from++;
@@ -297,6 +368,10 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
       if (state.complete) return;
       state.complete = true;
       delete root.dataset.rendering;
+      if (state.position) {
+        state.position.until = Date.now() + LAYOUT_SETTLE_MS;
+        restoreReadingPosition(true);
+      }
       setDomVersion((v) => v + 1);
       setRendered((v) => v + 1);
       onRenderedRef.current?.();
@@ -315,7 +390,10 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
           insert();
           if (performance.now() - t0 >= SLICE_MS) break;
         }
-        if (next < chunks.length) timer = window.setTimeout(step, 0);
+        if (next < chunks.length) {
+          restoreReadingPosition(true);
+          timer = window.setTimeout(step, 0);
+        }
         else finish();
       };
       step();
@@ -326,6 +404,36 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chunks, eager]);
+
+  useLayoutEffect(() => {
+    const root = ref.current;
+    if (!root || !liveUpdate || source !== content) return;
+    const now = Date.now();
+    const highlights = liveUpdate.highlights.filter((range) => range.expiresAt > now);
+    if (!highlights.length) return;
+    const blocks = changedPreviewBlocks(root, highlights, dom.current.complete);
+    for (const block of blocks.keys()) block.classList.add("live-change");
+    let timer: number | undefined;
+    const schedule = () => {
+      const time = Date.now();
+      let next = Infinity;
+      for (const [block, until] of blocks) {
+        if (until <= time) {
+          block.classList.remove("live-change");
+          blocks.delete(block);
+        } else next = Math.min(next, until);
+      }
+      if (Number.isFinite(next)) timer = window.setTimeout(() => {
+        schedule();
+        onRenderedRef.current?.();
+      }, next - time);
+    };
+    schedule();
+    return () => {
+      window.clearTimeout(timer);
+      for (const block of blocks.keys()) block.classList.remove("live-change");
+    };
+  }, [content, source, chunks, liveUpdate, rendered]);
 
   /** まだ入れていない塊があれば、すぐに全部入れる */
   const renderAll = useCallback(() => {

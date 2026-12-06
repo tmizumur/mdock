@@ -304,7 +304,12 @@ button.outline-toggle:hover { color: var(--fg); }
 @container (max-width: 380px) { .markdown-body { padding-inline: 12px; } }
 @media screen {
   .pane-body > .markdown-body { contain: paint; }
+  .markdown-body .live-change {
+    box-shadow: -7px 0 0 -4px var(--git-modified);
+    animation: live-change-block var(--motion-layout) ease-out;
+  }
 }
+@keyframes live-change-block { from { box-shadow: -7px 0 0 -4px transparent; } }
 .markdown-body h1 { font-size: calc(var(--doc-font-size) + var(--heading-1-size) - 15px); font-weight: 700; margin: 0.6em 0 0.5em; }
 .markdown-body h2 {
   font-size: calc(var(--doc-font-size) + var(--heading-2-size) - 15px); font-weight: 600; margin: 1.4em 0 0.6em;
@@ -417,6 +422,11 @@ button.outline-toggle:hover { color: var(--fg); }
 .ruler-h.l1, .ruler-h.l2 { height: 2px; width: 9px; background: var(--fg); opacity: 0.7; }
 .ruler-h.l3 { width: 6px; }
 .ruler-find { position: absolute; left: 1px; width: 4px; height: 2px; background: var(--accent); pointer-events: none; }
+.ruler-change {
+  position: absolute; left: 1px; width: 6px; height: 3px; border-radius: 1px;
+  background: var(--git-modified); pointer-events: none; animation: live-change-mark var(--motion-layout) ease-out;
+}
+@keyframes live-change-mark { from { opacity: 0; } }
 .ruler-view {
   position: absolute; left: 0; right: 0; pointer-events: none;
   background: var(--accent-soft);

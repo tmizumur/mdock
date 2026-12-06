@@ -230,7 +230,7 @@ describe("ワークスペースの読み込みと保存", () => {
     expect(paneTabs()).toEqual([["/search.md", true], ["/link-new.md", false], ["/finder.md", false], ["/created.md", false]]);
   });
 
-  it("検索の更新が先に終わっても、最新の本文と一致行を一緒に反映する", async () => {
+  it("検索の更新が先に終わっても、最新の本文と一致行と変更箇所を一緒に反映する", async () => {
     const path = "/work/note.md";
     const oldText = "一致\n元の末尾";
     const newText = "前置き\n別の段落\n一致";
@@ -260,9 +260,16 @@ describe("ワークスペースの読み込みと保存", () => {
     vi.mocked(readTextResult).mockResolvedValueOnce(success(newText));
     await act(() => host.querySelector<HTMLButtonElement>(".folder-search-match")!.click());
     expect(activeDoc()).toMatchObject({ id: tabId, content: newText, saved: newText, line: { line: 2, column: 0 } });
+    const liveUpdate = activeDoc().liveUpdate;
+    expect(liveUpdate?.highlights).toEqual([
+      { start: 0, end: 2, expiresAt: expect.any(Number) },
+      { start: 3, end: 3, expiresAt: expect.any(Number) },
+    ]);
 
     await act(() => finishReload(success(oldText)));
     expect(activeDoc()).toMatchObject({ content: newText, line: { line: 2 } });
+    await reloadFile(success(newText), path);
+    expect(activeDoc().liveUpdate).toBe(liveUpdate);
   });
 
   it.each([
@@ -450,6 +457,19 @@ describe("ワークスペースの読み込みと保存", () => {
     await reloadFile(success("外部の内容"));
     expect(activeDoc().externalReadError).toBeUndefined();
     expect(activeDoc()).toMatchObject({ content: "編集中", external: { text: "外部の内容" } });
+  });
+
+  it("監視で差し替わった本文の変更位置を記録し、同じ内容の通知では更新し直さない", async () => {
+    vi.mocked(readTextResult).mockResolvedValue(success("元の段落"));
+    await act(() => workspace.openFile("/note.md", "p0"));
+    expect(activeDoc().liveUpdate).toBeUndefined();
+
+    const changed = success("追加の段落\n\n元の段落");
+    await reloadFile(changed);
+    const update = activeDoc().liveUpdate;
+    expect(update?.highlights).toEqual([{ start: 0, end: 2, expiresAt: expect.any(Number) }]);
+    await reloadFile(changed);
+    expect(activeDoc().liveUpdate).toBe(update);
   });
 
   it("複製したペインを別々に編集すると、最初の保存前に確認し、もう片方の上書きにも確認する", async () => {
