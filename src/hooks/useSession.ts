@@ -19,6 +19,7 @@ export function useRestoreSession(
   const [ready, setReady] = useState(false);
   /** サイドバーとペイン全体の幅 */
   const sidebarLayout = useRef<Session["sidebar"]>(undefined);
+  const outlineHeight = useRef<Session["outlineHeight"]>(undefined);
 
   // 起動時: 前回のフォルダ・タブ・表示モード・スクロール位置・未保存の編集を復元
   useEffect(() => {
@@ -27,6 +28,7 @@ export function useRestoreSession(
       const s = await restoreSession();
       if (!active) return;
       sidebarLayout.current = s.sidebar;
+      outlineHeight.current = s.outlineHeight;
       const ids = leaves(s.layout);
       const [, restored] = await Promise.all([
         s.root && openFolder(s.root, false, true),
@@ -42,11 +44,11 @@ export function useRestoreSession(
     return () => { active = false; };
   }, [apply, focusPane, openFolder, scrolls]);
 
-  return { ready, sidebarLayout };
+  return { ready, sidebarLayout, outlineHeight };
 }
 
 export function usePersist(
-  { ready, sidebarLayout }: ReturnType<typeof useRestoreSession>,
+  { ready, sidebarLayout, outlineHeight }: ReturnType<typeof useRestoreSession>,
   { root, rootRef }: Pick<ReturnType<typeof useFolder>, "root" | "rootRef">,
   { activeIdx, activeRef, confirmDirty, scrolls, ws, wsRef }:
     Pick<ReturnType<typeof useWorkspace>, "activeIdx" | "activeRef" | "confirmDirty" | "scrolls" | "ws" | "wsRef">,
@@ -74,12 +76,13 @@ export function usePersist(
       layout: w.layout,
       activePane: activeRef.current,
       ...(sidebarLayout.current ? { sidebar: sidebarLayout.current } : {}),
+      outlineHeight: outlineHeight.current,
     };
     // 先に始まった自動保存が、終了直前の書き出しを上書きしないようにする。
     const write = lastWrite.current.then(() => saveSession(JSON.stringify(s), requestId));
     lastWrite.current = write.catch(() => {});
     return write;
-  }, [activeRef, rootRef, scrolls, sidebarLayout, wsRef]);
+  }, [activeRef, outlineHeight, rootRef, scrolls, sidebarLayout, wsRef]);
 
   const schedulePersist = useCallback(() => {
     window.clearTimeout(saveTimer.current);

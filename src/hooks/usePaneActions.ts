@@ -1,37 +1,74 @@
 import { useState } from "react";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { type MenuItem } from "../components/Dialogs";
 import { type PaneCommand } from "../components/Pane";
-import { printWindow } from "../lib/api";
+import { copyText, printWindow } from "../lib/api";
+import { findTreeRevealTarget } from "../lib/fileTree";
 import { type Side } from "../lib/layout";
 import { RENDER_ALL, renderAllPending } from "../lib/markdown";
 import { activeTab, tabTitle } from "../lib/tabs";
+import { allTabs } from "../lib/workspace";
+import { type useFolder } from "./useFolder";
+import { useTreeRevealTarget } from "./useTreeRevealTarget";
 import { type useWorkspace } from "./useWorkspace";
 
 export function usePaneActions(
-  { wsRef, focusPane, updatePane, updateActiveTab, otherPane, splitTab, closeTab, closeOthers, compareWithOther, moveTab }:
-    Pick<ReturnType<typeof useWorkspace>, "wsRef" | "focusPane" | "updatePane" | "updateActiveTab" | "otherPane" | "splitTab" | "closeTab" | "closeOthers" | "compareWithOther" | "moveTab">,
+  { ws, wsRef, focusPane, updatePane, updateActiveTab, otherPane, splitTab, closeTab, closeOthers, closeTabsToRight, compareWithOther, moveTab }:
+    Pick<ReturnType<typeof useWorkspace>, "ws" | "wsRef" | "focusPane" | "updatePane" | "updateActiveTab" | "otherPane" | "splitTab" | "closeTab" | "closeOthers" | "closeTabsToRight" | "compareWithOther" | "moveTab">,
+  { root, tree, rootRef, treeRef }: Pick<ReturnType<typeof useFolder>, "root" | "tree" | "rootRef" | "treeRef">,
+  { revealInTree, onError }: {
+    revealInTree: (path: string) => void;
+    onError: (message: string) => void;
+  },
 ) {
   const [commands, setCommands] = useState<Record<string, PaneCommand>>({});
-  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const [tabMenu, setMenu] = useState<{ x: number; y: number; paneId: string; tabId: string } | null>(null);
+  const menuPane = tabMenu ? ws.panes[tabMenu.paneId] : undefined;
+  const menuTab = menuPane?.tabs.find((tab) => tab.id === tabMenu?.tabId);
+  const treeTarget = useTreeRevealTarget(root, tree, menuTab?.kind === "doc" ? menuTab : null);
 
   const openTabMenu = (paneId: string, tabIdx: number, x: number, y: number) => {
-    const p = wsRef.current.panes[paneId];
-    const t = p?.tabs[tabIdx];
-    if (!t) return;
+    const tab = wsRef.current.panes[paneId]?.tabs[tabIdx];
+    if (tab) setMenu({ x, y, paneId, tabId: tab.id });
+  };
+
+  const buildMenu = () => {
+    if (!tabMenu || !menuPane || !menuTab) return null;
+    const { paneId, tabId, x, y } = tabMenu;
+    const tabIdx = menuPane.tabs.indexOf(menuTab);
     const op = otherPane(paneId);
-    const other = op ? activeTab(wsRef.current.panes[op]) : undefined;
-    const canCompare = t.kind === "doc" && !t.readError && other?.kind === "doc" && !other.readError;
+    const otherPaneState = op ? ws.panes[op] : undefined;
+    const other = otherPaneState && activeTab(otherPaneState);
+    const canCompare = menuTab.kind === "doc" && !menuTab.readError && other?.kind === "doc" && !other.readError;
     const splitThis = (side: Side) => {
       updatePane(paneId, (q) => ({ ...q, active: tabIdx }));
       splitTab(paneId, side);
     };
-    setMenu({
+    const withCurrentPath = (action: (path: string) => void) => () => {
+      const tab = allTabs(wsRef.current).find((tab) => tab.id === tabId);
+      if (tab?.kind === "doc") action(tab.path);
+    };
+    const fileItems: MenuItem[] = menuTab.kind === "doc" ? [
+      { label: "Finder で表示", onClick: withCurrentPath((path) => revealItemInDir(path).catch((err) => onError(String(err)))) },
+      { label: "パスをコピー", onClick: withCurrentPath((path) => copyText(path).catch(() => onError("パスをコピーできませんでした。"))) },
+      {
+        label: "ツリーで表示",
+        onClick: withCurrentPath((path) => {
+          if (findTreeRevealTarget(rootRef.current, treeRef.current, path)) revealInTree(path);
+        }),
+        disabled: !treeTarget,
+      },
+      "sep",
+    ] : [];
+    return {
       x,
       y,
       items: [
         { label: "閉じる", onClick: () => closeTab(paneId, tabIdx) },
-        { label: "ほかのタブを閉じる", onClick: () => closeOthers(paneId, tabIdx), disabled: p.tabs.length < 2 },
+        { label: "ほかのタブを閉じる", onClick: () => closeOthers(paneId, tabIdx), disabled: menuPane.tabs.length < 2 },
+        { label: "右側のタブを閉じる", onClick: () => closeTabsToRight(paneId, tabId), disabled: tabIdx === menuPane.tabs.length - 1 },
         "sep",
+        ...fileItems,
         { label: "右に分割 (⌘\\)", onClick: () => splitThis("right") },
         { label: "下に分割", onClick: () => splitThis("bottom") },
         "sep",
@@ -41,10 +78,10 @@ export function usePaneActions(
           disabled: !canCompare,
         },
         op
-          ? { label: "隣のペインへ移動", onClick: () => moveTab(paneId, t.id, { paneId: op }), disabled: false }
-          : { label: "右に新しいペインを作って移動", onClick: () => moveTab(paneId, t.id, { paneId, split: "right" }), disabled: p.tabs.length < 2 },
-      ],
-    });
+          ? { label: "隣のペインへ移動", onClick: () => moveTab(paneId, tabId, { paneId: op }), disabled: false }
+          : { label: "右に新しいペインを作って移動", onClick: () => moveTab(paneId, tabId, { paneId, split: "right" }), disabled: menuPane.tabs.length < 2 },
+      ] satisfies MenuItem[],
+    };
   };
 
   /**
@@ -73,5 +110,5 @@ export function usePaneActions(
 
   const findInPane = (i: string) => setCommands((cs) => ({ ...cs, [i]: { type: "find", n: (cs[i]?.n ?? 0) + 1 } }));
 
-  return { commands, menu, setMenu, openTabMenu, printPane, toggleMode, findInPane };
+  return { commands, menu: buildMenu(), setMenu, openTabMenu, printPane, toggleMode, findInPane };
 }

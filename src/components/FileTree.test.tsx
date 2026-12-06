@@ -81,6 +81,48 @@ describe("ファイルツリーの選択同期", () => {
     expect(selected()).toBe(doc.name);
   });
 
+  it("ツリーで表示すると非アクティブなタブも展開し、読み込み後にスクロールする", () => {
+    const ref = createRef<FileTreeHandle>();
+    const sub = { ...folder, name: "sub", path: `${folder.path}/sub`, children: [], loaded: false };
+    const doc = { ...b, path: `${sub.path}/b.md` };
+    show(a.path, [{ ...folder, children: [a, sub] }], ref);
+    tree().focus();
+    scrollToIndex.mockClear();
+
+    act(() => ref.current!.revealPath(doc.path));
+    expect(onLoadDirectory).toHaveBeenCalledWith(sub.path);
+    expect(scrollToIndex).not.toHaveBeenCalled();
+
+    show(a.path, [{ ...folder, children: [a, { ...sub, loaded: true, children: [doc] }] }], ref);
+    expect(selected()).toBe(doc.name);
+    expect(scrollToIndex).toHaveBeenCalledExactlyOnceWith(3, { align: "auto" });
+    expect(onOpen).not.toHaveBeenCalled();
+
+    act(() => ref.current!.revealPath(doc.path));
+    expect(scrollToIndex).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["click", "contextmenu", "ArrowDown"])("読み込み中に別のフォルダを選ぶと表示要求を取り消す（%s）", (action) => {
+    const ref = createRef<FileTreeHandle>();
+    const other = { ...folder, name: "other", path: "/w/other", children: [] };
+    const sub = { ...folder, name: "sub", path: `${folder.path}/sub`, children: [], loaded: false };
+    const doc = { ...b, path: `${sub.path}/b.md` };
+    show(a.path, [other, { ...folder, children: [a, sub] }], ref);
+    act(() => ref.current!.revealPath(doc.path));
+    expect(onLoadDirectory).toHaveBeenCalledWith(sub.path);
+
+    act(() => {
+      if (action === "ArrowDown") tree().dispatchEvent(new KeyboardEvent("keydown", { key: action, bubbles: true }));
+      else tree().querySelector('[role="treeitem"]')!.dispatchEvent(new MouseEvent(action, { bubbles: true, cancelable: true }));
+    });
+    expect(selected()).toBe(other.name);
+    scrollToIndex.mockClear();
+
+    show(a.path, [other, { ...folder, children: [a, { ...sub, loaded: true, children: [doc] }] }], ref);
+    expect(selected()).toBe(other.name);
+    expect(scrollToIndex).not.toHaveBeenCalled();
+  });
+
   it("ツリーにフォーカスがあれば選択だけを合わせ、⌘Enter だけが隣のペインに開く", () => {
     show(a.path);
     tree().focus();

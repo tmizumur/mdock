@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type Entry } from "./api";
-import { treeRows } from "./fileTree";
+import { findTreeRevealTarget, treeRows } from "./fileTree";
 import { dirsToReread, indexTree, sameEntries, spliceTree } from "./liveReload";
 
 const root = "/workspace";
@@ -38,6 +38,22 @@ describe("ツリーの表示", () => {
   const visible = (entries: Entry[], open: Record<string, boolean>) =>
     treeRows(entries, root, { open, expandTop: true, creating: null })
       .flatMap((row) => row.kind === "entry" ? [row.entry.path] : []);
+
+  it("ツリー内のファイルと未読フォルダの中は表示を試せる", () => {
+    expect(findTreeRevealTarget(root + "/", full, file.path)).toEqual({ path: file.path, parents: [docs, archive] });
+    expect(findTreeRevealTarget(root, shallow, file.path)).toEqual({ path: file.path, parents: [docs, archive], unloadedFolder: archive });
+    expect(findTreeRevealTarget(root, full, `${empty}/note.md`)).toBeUndefined();
+    expect(findTreeRevealTarget(root, full, "/workspace-other/docs/archive/note.md")).toBeUndefined();
+    expect(findTreeRevealTarget(null, full, file.path)).toBeUndefined();
+  });
+
+  it("ルートや親フォルダの表記もツリーに合わせ、同じ階層に完全一致があれば優先する", () => {
+    const upper = { ...file, path: `${archive}/NOTE.md`, name: "NOTE.md" };
+    const colliding = [dir(docs, [dir(archive, [upper, file])])];
+    expect(findTreeRevealTarget(root, full, "/WORKSPACE/Docs/Archive/NOTE.md")).toEqual({ path: file.path, parents: [docs, archive] });
+    expect(findTreeRevealTarget(root, colliding, file.path)?.path).toBe(file.path);
+    expect(findTreeRevealTarget(root, colliding, `${archive}/Note.md`)).toBeUndefined();
+  });
 
   it("全体を差し替えても、展開と折りたたみの指定を保持する", () => {
     const open = { [archive]: true, [empty]: false };

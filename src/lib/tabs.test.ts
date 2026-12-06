@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { type DocTab, type Session, isPreview, migrateSession, settlePanePreviews, settlePreview } from "./tabs";
+import { type DocTab, type Session, defaultSession, isPreview, migrateSession, settlePanePreviews, settlePreview, tabParentLabels } from "./tabs";
+
+it("同名の別ファイルにだけ親フォルダを添え、親の名前も重なれば親のパスで区別する", () => {
+  const doc = (id: string, path: string): DocTab => ({ id, kind: "doc", path, content: "", saved: "", mode: "view" });
+  expect(tabParentLabels([
+    doc("a", "/work/api/README.md"), doc("b", "/work/web/README.md"), doc("c", "/other/api/README.md"),
+    doc("d", "/work/note.md"), doc("e", "/work/note.md"),
+  ])).toEqual(new Map([
+    ["/work/api/README.md", "work/api"], ["/work/web/README.md", "web"], ["/other/api/README.md", "other/api"],
+  ]));
+});
+
+it("長い共通パスを省き、同名タブを区別できる最短の親パスを添える", () => {
+  const shared = "/Users/example/workspace/projects/product/source";
+  const paths = [`${shared}/api/docs/README.md`, `${shared}/web/docs/README.md`, "/docs/README.md", "/README.md"];
+  const tabs: DocTab[] = paths.map((path) => ({ id: path, kind: "doc", path, content: "", saved: "", mode: "view" }));
+  const labels = tabParentLabels(tabs);
+
+  expect(paths.map((path) => labels.get(path))).toEqual(["api/docs", "web/docs", "/docs", "/"]);
+});
 
 describe("仮のタブ", () => {
   const tab: DocTab = { id: "a", kind: "doc", path: "/a.md", content: "本文", saved: "本文", mode: "view", preview: true };
@@ -104,10 +123,19 @@ describe("セッションの移行", () => {
       },
       activePane: "other",
       sidebar: { sidebar: 20, panes: 80 },
+      outlineHeight: 47,
     };
 
     expect(migrateSession(session)).toEqual(session);
     expect(migrateSession({ ...session, activePane: "missing" })).toEqual({ ...session, activePane: "main" });
+  });
+
+  it("アウトラインの高さがない旧セッションや無効な値を標準の高さで開ける", () => {
+    const session = defaultSession();
+    expect(migrateSession(session)).not.toHaveProperty("outlineHeight");
+    for (const outlineHeight of [0, 100, -20, Infinity, NaN, "45"]) {
+      expect(migrateSession({ ...session, outlineHeight })).toEqual(session);
+    }
   });
 
   it.each([

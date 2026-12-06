@@ -3,6 +3,21 @@
 import { expect, it } from "vitest";
 import styles from "./styles.css?raw";
 
+it("高さを縮めたアウトラインは、ヘッダーを残して見出し一覧をスクロールできる", () => {
+  const element = document.head.appendChild(document.createElement("style"));
+  element.textContent = styles;
+  try {
+    const rules = Array.from(element.sheet!.cssRules).filter((rule): rule is CSSStyleRule => rule instanceof CSSStyleRule);
+    const styleOf = (selector: string) => rules.find((rule) => rule.selectorText === selector)?.style;
+    expect(styleOf(".outline")?.height).toBe("100%");
+    expect(styleOf(".outline-head")?.flexShrink).toBe("0");
+    expect(styleOf(".outline-list")?.minHeight).toBe("0px");
+    expect(styleOf(".outline-list")?.overflow).toBe("auto");
+  } finally {
+    element.remove();
+  }
+});
+
 it("macOS の視差効果を減らす設定でアニメーションと画面遷移の動きを止める", () => {
   const element = document.head.appendChild(document.createElement("style"));
   element.textContent = styles;

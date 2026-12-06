@@ -1,9 +1,10 @@
-import { memo, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { beginDrag } from "../lib/dnd";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { ChevronRight, ChevronsDownUp, FilePlus, FolderPlus } from "lucide-react";
 import { Entry, copyText, createEntry, dirname, isMarkdown, norm, renameEntry, trashEntry } from "../lib/api";
+import { useTreeRevealTarget } from "../hooks/useTreeRevealTarget";
 import { type Creating, type Row, isFolderOpen, treeRows } from "../lib/fileTree";
 import { TreeIcon, fileIcon, folderIcon } from "../lib/fileIcons";
 import { treeRowPadding, treeRowWidth } from "../lib/sidebarWidth";
@@ -28,7 +29,7 @@ type Props = {
   git: GitLookup;
 };
 
-export type FileTreeHandle = { measureWidth: () => number };
+export type FileTreeHandle = { measureWidth: () => number; revealPath: (path: string) => void };
 
 const ROW_H = 28;
 
@@ -63,9 +64,11 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
   const [expandTop, setExpandTop] = useState(true);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<string | null>(null);
+  const [reveal, setReveal] = useState<{ path: string; explicit: boolean; scroll: boolean } | null>(null);
   const [creating, setCreating] = useState<Creating | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const target = useTreeRevealTarget(root, entries, reveal);
 
   const isOpen = (e: Entry, depth: number) => isFolderOpen(e.path, depth, open, expandTop);
 
@@ -83,7 +86,14 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     }
   }, [rows, open, expandTop, onLoadDirectory]);
 
+  // 明示的な表示要求なら、すでに展開済みの未読フォルダも再試行する。
+  const retryFolder = reveal?.explicit ? target?.unloadedFolder : undefined;
+  useEffect(() => {
+    if (retryFolder) onLoadDirectory(retryFolder);
+  }, [reveal, retryFolder, onLoadDirectory]);
+
   useImperativeHandle(ref, () => ({
+    revealPath: (path) => setReveal({ path, explicit: true, scroll: true }),
     measureWidth() {
       const tree = scroller.current;
       if (!tree) return 0;
@@ -131,10 +141,15 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     if (index >= 0) virt.scrollToIndex(index, { align: "auto" });
   }, [creating, rows, virt]);
 
-  const indexOf = (path: string | null) => (path ? rows.findIndex((r) => r.kind === "entry" && r.entry.path === path) : -1);
+  const indexOf = useCallback((path: string | null) => path ? rows.findIndex((r) => r.kind === "entry" && r.entry.path === path) : -1, [rows]);
+
+  const selectManually = (path: string) => {
+    setReveal(null);
+    setSelected(path);
+  };
 
   const select = (path: string) => {
-    setSelected(path);
+    selectManually(path);
     const i = indexOf(path);
     if (i >= 0) virt.scrollToIndex(i, { align: "auto" });
   };
@@ -154,7 +169,7 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     if (!c || !name.trim()) return;
     try {
       const path = await createEntry(c.dir, name, c.isDir);
-      setSelected(path);
+      selectManually(path);
       onChanged();
       if (!c.isDir) onOpen(path, false, false, "create");
     } catch (e) {
@@ -167,7 +182,7 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     if (!name.trim() || name === old) return;
     try {
       const to = await renameEntry(path, name);
-      setSelected(to);
+      selectManually(to);
       onRenamed(path, to);
       onChanged();
     } catch (e) {
@@ -183,11 +198,12 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     }
   };
   const relPath = (p: string) => (norm(p).startsWith(norm(root) + "/") ? norm(p).slice(norm(root).length + 1) : p);
+  const copyPath = (path: string) => copyText(path).catch(() => onError("パスをコピーできませんでした。"));
 
   const openMenu = (ev: React.MouseEvent, e: Entry | null) => {
     ev.preventDefault();
     ev.stopPropagation();
-    if (e) setSelected(e.path);
+    if (e) selectManually(e.path);
     const dir = e ? (e.is_dir ? e.path : dirname(e.path)) : root;
     const target = e?.path ?? root;
     setMenu({
@@ -205,8 +221,8 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
             ] as MenuItem[])
           : []),
         { label: "Finder で表示", onClick: () => revealItemInDir(target).catch((err) => onError(String(err))) },
-        { label: "パスをコピー", onClick: () => copyText(target) },
-        { label: "相対パスをコピー", onClick: () => copyText(e ? relPath(target) : "."), disabled: !e },
+        { label: "パスをコピー", onClick: () => copyPath(target) },
+        { label: "相対パスをコピー", onClick: () => copyPath(e ? relPath(target) : "."), disabled: !e },
       ],
     });
   };
@@ -251,34 +267,24 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
   };
 
   // 操作中のペインのファイルが変わったら、ツリーの選択も合わせる（親フォルダを開いて、見える位置までスクロール）
-  const reveal = useRef<string | null>(null);
   useLayoutEffect(() => {
-    reveal.current = null;
-    const base = norm(root).replace(/\/+$/, "");
-    const path = activePath && norm(activePath);
-    if (!activePath || !path?.startsWith(base + "/")) {
-      setSelected(null);
-      return;
-    }
-    setSelected(activePath);
-    const parents: string[] = [];
-    for (let d = dirname(path); d.length > base.length; d = dirname(d)) parents.unshift(d);
-    if (parents.length) {
-      setOpen((o) => (parents.every((d, depth) => isFolderOpen(d, depth, o, expandTop))
-        ? o : { ...o, ...Object.fromEntries(parents.map((d) => [d, true])) }));
-    }
-    if (!scroller.current?.contains(document.activeElement)) reveal.current = activePath;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setSelected(null);
+    setReveal(activePath ? { path: activePath, explicit: false, scroll: !scroller.current?.contains(document.activeElement) } : null);
   }, [activePath, root]);
   useLayoutEffect(() => {
-    const target = reveal.current;
     if (!target) return;
-    const i = indexOf(target);
+    setSelected(target.path);
+    const { parents } = target;
+    setOpen((o) => parents.every((d, depth) => isFolderOpen(d, depth, o, expandTop))
+      ? o : { ...o, ...Object.fromEntries(parents.map((d) => [d, true])) });
+  }, [target, expandTop]);
+  useLayoutEffect(() => {
+    if (!reveal || !target) return;
+    const i = indexOf(target.path);
     if (i < 0) return; // 親フォルダの読み込みを待つ
-    reveal.current = null;
-    if (!scroller.current?.contains(document.activeElement)) virt.scrollToIndex(i, { align: "auto" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePath, root, rows]);
+    setReveal((pending) => pending === reveal ? null : pending);
+    if (reveal.scroll && (reveal.explicit || !scroller.current?.contains(document.activeElement))) virt.scrollToIndex(i, { align: "auto" });
+  }, [reveal, target, indexOf, virt]);
 
   const createInSelection = (isDir: boolean) => {
     const row = rows[indexOf(selected)];
@@ -289,6 +295,7 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
   return (
     <>
       <ExplorerControls onCreate={createInSelection} onCollapse={() => {
+        setReveal(null);
         setExpandTop(false);
         setOpen({});
         setCreating(null);
@@ -340,7 +347,7 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
                       active={!r.entry.is_dir && openPaths.includes(r.entry.path)}
                       selected={selected === r.entry.path}
                       onClick={(ev) => {
-                        setSelected(r.entry.path);
+                        selectManually(r.entry.path);
                         if (r.entry.is_dir) toggle(r.entry, r.depth);
                         else if (ev.detail > 1) onOpen(r.entry.path, ev.metaKey || ev.ctrlKey, ev.altKey, "pin");
                         else onOpen(r.entry.path, ev.metaKey || ev.ctrlKey, ev.altKey);
