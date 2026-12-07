@@ -1,3 +1,5 @@
+#[cfg(feature = "e2e")]
+mod e2e;
 mod exit;
 mod git;
 #[cfg(target_os = "macos")]
@@ -787,6 +789,12 @@ fn config_file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
 }
 
 fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(feature = "e2e")]
+    let dir = match e2e::config_dir_override() {
+        Some(dir) => dir,
+        None => app.path().app_config_dir().map_err(|e| e.to_string())?,
+    };
+    #[cfg(not(feature = "e2e"))]
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
@@ -1269,6 +1277,8 @@ pub fn run() {
         .menu(build_menu)
         .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
         .setup(|app| {
+            #[cfg(feature = "e2e")]
+            e2e::start(app.handle());
             // 前回開いていたウィンドウを全部開き直す
             for label in load_window_list(app.handle()) {
                 create_window(app.handle(), &label)?;
