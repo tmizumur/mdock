@@ -190,12 +190,12 @@ button { font: inherit; color: inherit; cursor: pointer; transition: var(--color
 .folder-search-match mark { min-width: 0; flex: 0 0 auto; max-width: 70%; background: var(--find); color: var(--fg); }
 .folder-search-match mark:empty { width: 2px; height: 1em; }
 .markdown-body .folder-search-jump { outline: 1px solid var(--accent); background-color: var(--accent-soft); }
-.tree { overflow: auto; flex: 1; min-height: 0; padding-bottom: 16px; outline: none; }
+.tree { overflow: auto; flex: 1; min-height: 0; padding-bottom: 16px; font-size: 13px; outline: none; }
 .tree-item { position: absolute; top: 0; left: 0; right: 0; transition: transform var(--motion-layout) var(--ease-out); }
 .tree-row {
   display: flex; align-items: center; gap: 6px;
   padding: 3px 8px; white-space: nowrap; overflow: hidden;
-  cursor: pointer; font-size: 13px; border-radius: var(--radius-row); margin: 0 6px;
+  cursor: pointer; border-radius: var(--radius-row); margin: 0 6px;
   height: 28px; transition: var(--color-transition);
 }
 .tree-row:hover { background: var(--bg-hover); }
@@ -215,7 +215,7 @@ button { font: inherit; color: inherit; cursor: pointer; transition: var(--color
 .tree-icon { flex-shrink: 0; }
 .tree-row .tree-icon { color: var(--fg-faint); }
 .tree-row:is(.active, .selected) .tree-icon { color: var(--accent); }
-.tree-name { overflow: hidden; text-overflow: ellipsis; }
+.tree-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .tree-row.dim:not(.git-I) .tree-icon { opacity: 0.75; }
 /* git の変更状態: ファイルは名前の色と記号、フォルダは点 */
 .git-badge { margin-left: auto; padding-left: 6px; flex-shrink: 0; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
