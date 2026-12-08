@@ -1,12 +1,14 @@
 import { loadSession, readTextResult } from "./api";
-import { type DiffTab, type DocTab, type PaneState, type SavedPane, type SavedTab, type Session, type Tab, defaultSession, emptyPane, isDirty, migrateSession, newId, receiveDiffText, receiveDocText, settlePanePreviews } from "./tabs";
+import { type DiffTab, type DocTab, type PaneState, type SavedPane, type SavedTab, type Session, type Tab, type TabScroll, defaultSession, emptyPane, isDirty, migrateSession, newId, receiveDiffText, receiveDocText, settlePanePreviews } from "./tabs";
 
-export function saveTabState(t: Tab, scroll: number): SavedTab {
+export function saveTabState(t: Tab, position: TabScroll): SavedTab {
+  const scroll = typeof position === "number" ? position : position.top;
   if (t.kind === "diff") {
     const left = t.reads?.left?.force;
     const right = t.reads?.right?.force;
     return {
       kind: "diff", left: t.left, right: t.right, scroll, force: left || right ? { left, right } : undefined,
+      ...(typeof position === "number" ? {} : { scrollAnchor: { rowKey: position.rowKey, offset: position.offset } }),
       ...(t.expanded?.length ? { expanded: t.expanded } : {}),
     };
   }
@@ -34,10 +36,13 @@ export async function restoreSession(): Promise<Session> {
   return defaultSession();
 }
 
-async function restoreTab(t: SavedTab, scrolls: Map<string, number>): Promise<Tab | null> {
+async function restoreTab(t: SavedTab, scrolls: Map<string, TabScroll>): Promise<Tab | null> {
   const id = newId();
   if (t?.kind === "diff" && typeof t.left === "string" && typeof t.right === "string") {
-    scrolls.set(id, t.scroll ?? 0);
+    const top = Number.isFinite(t.scroll) ? Math.max(0, t.scroll) : 0;
+    const anchor = t.scrollAnchor;
+    scrolls.set(id, anchor && typeof anchor.rowKey === "string" && Number.isFinite(anchor.offset) && anchor.offset >= 0
+      ? { top, rowKey: anchor.rowKey, offset: anchor.offset } : top);
     const leftForce = t.force?.left === true ? true : undefined;
     const rightForce = t.force?.right === true ? true : undefined;
     const [left, right] = await Promise.all([readTextResult(t.left, leftForce), readTextResult(t.right, rightForce)]);
@@ -73,7 +78,7 @@ async function restoreTab(t: SavedTab, scrolls: Map<string, number>): Promise<Ta
   return info ? receiveDocText(tab, info) : tab;
 }
 
-export async function restorePane(p: SavedPane | undefined, scrolls: Map<string, number>): Promise<PaneState> {
+export async function restorePane(p: SavedPane | undefined, scrolls: Map<string, TabScroll>): Promise<PaneState> {
   if (!p?.tabs?.length) return emptyPane();
   const results = await Promise.all(p.tabs.map((t) => restoreTab(t, scrolls)));
   // 壊れたタブの情報を除き、選んでいたタブの位置を合わせる。

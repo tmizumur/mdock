@@ -125,8 +125,8 @@ export default function App() {
       rootDir={root}
       command={commands[i]}
       scrollOf={(id) => scrolls.current.get(id) ?? 0}
-      onScroll={(id, top) => {
-        scrolls.current.set(id, top);
+      onScroll={(id, position) => {
+        scrolls.current.set(id, position);
         schedulePersist();
       }}
       onDiffExpand={(id, expanded) => updateActiveTab(i, (t) => t.kind === "diff" && t.id === id ? { ...t, expanded } : t)}

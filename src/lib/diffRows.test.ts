@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildRows, computeRows, foldRows, isTooLarge, type Row } from "./diffRows";
+import { buildRows, computeRows, diffLineWords, foldRows, isTooLarge, type Row } from "./diffRows";
 
 describe("buildRows", () => {
   it("変更なしの行に左右同じ行番号を付ける", () => {
@@ -45,6 +45,66 @@ describe("buildRows", () => {
       added: 1,
       removed: 2,
     });
+  });
+
+  it("書き換えの直前に挿入した行だけを追加として残す", () => {
+    const { rows, added, removed } = buildRows("上限は10件\n認証は必要\n共通\n", "以下の設定を確認してください。\n上限は12件\n認証は不要\n共通\n");
+
+    expect(rows).toEqual([
+      { left: null, right: { n: 1, text: "以下の設定を確認してください。" }, kind: "add" },
+      { left: { n: 1, text: "上限は10件" }, right: { n: 2, text: "上限は12件" }, kind: "change" },
+      { left: { n: 2, text: "認証は必要" }, right: { n: 3, text: "認証は不要" }, kind: "change" },
+      { left: { n: 3, text: "共通" }, right: { n: 4, text: "共通" }, kind: "same" },
+    ]);
+    expect({ added, removed }).toEqual({ added: 3, removed: 2 });
+  });
+
+  it("削除と挿入が同じブロックにあっても、書き換えを順番どおりに対応付ける", () => {
+    const { rows } = buildRows("上限は10件\n古い設定\n認証は必要\n", "上限は12件\n認証は不要\n詳細はこちら\n");
+
+    expect(rows.map(({ kind, left, right }) => [kind, left?.n, right?.n])).toEqual([
+      ["change", 1, 1], ["del", 2, undefined], ["change", 3, 2], ["add", undefined, 3],
+    ]);
+  });
+
+  it("大きな差分ブロックでも挿入の後に続く書き換えを対応付ける", () => {
+    const settings = (limit: number) => Array.from({ length: 200 }, (_, i) => `設定 ${i} の上限は${limit}件です。\n`).join("");
+    const { rows } = buildRows(settings(10), `以下の設定を確認してください。\n${settings(12)}`);
+
+    expect(rows[0].kind).toBe("add");
+    expect(rows.slice(1).map(({ left, right }) => [left?.n, right?.n])).toEqual(
+      Array.from({ length: 200 }, (_, i) => [i + 1, i + 2]),
+    );
+  });
+});
+
+describe("diffLineWords", () => {
+  it("長い日本語の段落で変わった数字と語だけを拾う", () => {
+    const context = "この設定はすべての利用者に適用されます。".repeat(210);
+    const before = `${context}上限は10件です。認証は必要です。${context}`;
+    const after = `${context}上限は12件です。認証は不要です。${context}`;
+    expect(before.length + after.length).toBeGreaterThan(16_384);
+    const words = diffLineWords(before, after);
+
+    expect(words?.left.filter((part) => part.changed).map((part) => part.text)).toEqual(["10", "必要"]);
+    expect(words?.right.filter((part) => part.changed).map((part) => part.text)).toEqual(["12", "不要"]);
+    expect(words?.left.map((part) => part.text).join("")).toBe(before);
+    expect(words?.right.map((part) => part.text).join("")).toBe(after);
+  });
+
+  it("空白を含む元の内容を両側で再現し、絵文字をまとめて扱う", () => {
+    const before = "  担当: 👩‍💻\t  確認済み  ";
+    const after = "  担当: 👨‍💻\t 確認済み  ";
+    const words = diffLineWords(before, after);
+
+    expect(words?.left.map((part) => part.text).join("")).toBe(before);
+    expect(words?.right.map((part) => part.text).join("")).toBe(after);
+    expect(words?.right.filter((part) => part.changed).map((part) => part.text).join("")).toBe("👨‍💻 ");
+  });
+
+  it("変わった語が極端に長いときは行内の比較を省く", () => {
+    const word = "a".repeat(20_000);
+    expect(diffLineWords(word + "10", word + "12")).toBeUndefined();
   });
 });
 
