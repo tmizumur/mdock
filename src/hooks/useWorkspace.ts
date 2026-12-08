@@ -429,6 +429,43 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     updatePane(paneId, (q) => ({ tabs: q.tabs.filter((t) => t.id === keep.id), active: 0 }));
   };
 
+  const closeTabsToRight = async (paneId: string, keepId: string) => {
+    const pane = wsRef.current.panes[paneId];
+    const keepAt = pane?.tabs.findIndex((tab) => tab.id === keepId) ?? -1;
+    if (!pane || keepAt < 0) return;
+    const targets = pane.tabs.slice(keepAt + 1);
+    if (!targets.length) return;
+    const choice = await confirmDirty(targets);
+    if (choice === "cancel") return;
+
+    // 確認中に開いたタブや、右側から移動したタブは残す。
+    const before = new Map(targets.map((tab) => [tab.id, tab]));
+    updatePane(paneId, (current) => {
+      const keepAt = current.tabs.findIndex((tab) => tab.id === keepId);
+      if (keepAt < 0) return current;
+      const closing: Tab[] = [];
+      const tabs = current.tabs.filter((tab, i) => {
+        if (i <= keepAt || !before.has(tab.id)) return true;
+        closing.push(tab);
+        return false;
+      });
+      if (!closing.length) return current;
+      if (closing.some((tab) => {
+        if (tab.kind !== "doc" || !isDirty(tab)) return false;
+        const previous = before.get(tab.id);
+        return choice !== "discard" || previous?.kind !== "doc" || !isDirty(previous) ||
+          previous.content !== tab.content || !!previous.bom !== !!tab.bom;
+      })) {
+        setError("確認中に未保存の変更がありました。もう一度お試しください。");
+        return current;
+      }
+      for (const tab of closing) forgetScroll(tab.id);
+      const activeId = activeTab(current)?.id;
+      const active = tabs.findIndex((tab) => tab.id === activeId);
+      return { tabs, active: active < 0 ? keepAt : active };
+    });
+  };
+
   const pin = (tabId: string) => apply((w) => mapTabs(w, (t) => t.id === tabId ? pinTab(t) : t));
 
   /**
@@ -572,7 +609,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
   return {
     ws, wsRef, apply, activeIdx, activeRef, order, scrolls, previewScrolls, focusPane, livePane,
     updatePane, updateActiveTab, openFile, retryRead, confirmDirty, clearTabs, saveTab,
-    closeTab, closeActiveTab, closeOthers, pin, moveTab, splitTab, splitWith, cycleTab, navigate, recordJump,
+    closeTab, closeActiveTab, closeOthers, closeTabsToRight, pin, moveTab, splitTab, splitWith, cycleTab, navigate, recordJump,
     otherPane, compareWithOther, resetLayout, toggleSplit, onRenamed, onTreeOpen, onSplitResized,
   };
 }

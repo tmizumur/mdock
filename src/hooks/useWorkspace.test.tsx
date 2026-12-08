@@ -88,6 +88,70 @@ describe("ワークスペースの読み込みと保存", () => {
     vi.unstubAllGlobals();
   });
 
+  it("右側のタブに未保存の変更があれば確認し、残すタブに切り替える", async () => {
+    vi.mocked(readTextResult).mockResolvedValue(success("本文"));
+    for (const path of ["/left.md", "/keep.md", "/right.md", "/draft.md"]) await treeOpen(path, false, true);
+    const [, keep, right, draft] = workspace.ws.panes.p0.tabs;
+    act(() => workspace.updateActiveTab("p0", (tab) => ({ ...tab, content: "未保存" })));
+    workspace.scrolls.current.set(right.id, 12);
+    workspace.previewScrolls.current.set(draft.id, 20);
+    askUnsaved.mockResolvedValueOnce("cancel").mockResolvedValueOnce("discard");
+
+    await act(() => workspace.closeTabsToRight("p0", keep.id));
+    expect(askUnsaved).toHaveBeenCalledWith(expect.stringContaining("draft.md"), expect.any(String), undefined);
+    expect(workspace.ws.panes.p0.tabs).toHaveLength(4);
+    expect(activeDoc().id).toBe(draft.id);
+
+    await act(() => workspace.closeTabsToRight("p0", keep.id));
+    expect(paneTabs()).toEqual([["/left.md", false], ["/keep.md", false]]);
+    expect(activeDoc().id).toBe(keep.id);
+    expect(workspace.scrolls.current.has(right.id)).toBe(false);
+    expect(workspace.previewScrolls.current.has(draft.id)).toBe(false);
+  });
+
+  it("右側のタブを閉じる確認中に開いたタブは選択とともに残す", async () => {
+    vi.mocked(readTextResult).mockResolvedValue(success("本文"));
+    await treeOpen("/keep.md", false, true);
+    const keep = activeDoc();
+    await treeOpen("/draft.md", false, true);
+    act(() => workspace.updateActiveTab("p0", (tab) => ({ ...tab, content: "未保存" })));
+    let confirm!: (choice: "discard") => void;
+    askUnsaved.mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }));
+    let closing!: Promise<void>;
+    act(() => { closing = workspace.closeTabsToRight("p0", keep.id); });
+    await treeOpen("/new.md", false, true);
+    await act(async () => { confirm("discard"); await closing; });
+
+    expect(paneTabs()).toEqual([["/keep.md", false], ["/new.md", false]]);
+    expect(activeDoc().path).toBe("/new.md");
+  });
+
+  it("右側の複数のタブを保存中に追記したら、タブと下書きを残す", async () => {
+    vi.mocked(readTextResult).mockResolvedValue(success("本文"));
+    await treeOpen("/keep.md", false, true);
+    const keep = activeDoc();
+    for (const path of ["/first.md", "/second.md"]) {
+      await treeOpen(path, false, true);
+      act(() => workspace.updateActiveTab("p0", (tab) => ({ ...tab, content: "未保存" })));
+    }
+    let finishSaving!: (stamp: typeof savedStamp) => void;
+    vi.mocked(writeText).mockResolvedValueOnce(savedStamp).mockImplementationOnce(() => new Promise((resolve) => { finishSaving = resolve; }));
+    askUnsaved.mockResolvedValueOnce("save");
+    let closing!: Promise<void>;
+    await act(async () => { closing = workspace.closeTabsToRight("p0", keep.id); });
+    expect(writeText).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      workspace.updatePane("p0", (pane) => ({ ...pane, active: 1 }));
+      workspace.updateActiveTab("p0", (tab) => ({ ...tab, content: "保存を待つ間に追記" }));
+    });
+    await act(async () => { finishSaving(savedStamp); await closing; });
+
+    expect(workspace.ws.panes.p0.tabs).toHaveLength(3);
+    expect(activeDoc()).toMatchObject({ path: "/first.md", content: "保存を待つ間に追記", saved: "未保存" });
+    expect(setError).toHaveBeenLastCalledWith(expect.stringContaining("確認中に未保存の変更"));
+  });
+
   it("ツリーで開くと仮のタブになり、背面にあっても同じ位置で置き換える", async () => {
     vi.mocked(readTextResult).mockResolvedValue(success("本文"));
     await treeOpen("/a.md");

@@ -16,7 +16,7 @@ it("仮のタブの名前だけを斜体にし、ダブルクリックで固定�
   const pinned = { ...preview, id: "b", path: "/b.md", preview: undefined };
   try {
     act(() => root.render(<TabBar paneId="p0" pane={{ tabs: [preview, pinned], active: 0 }}
-      onActivate={noop} onClose={noop} onContextMenu={noop} onPin={onPin} />));
+      tabParents={new Map()} onActivate={noop} onClose={noop} onContextMenu={noop} onPin={onPin} />));
 
     expect([...host.querySelectorAll(".tab.preview .tab-name")].map((el) => el.textContent)).toEqual(["a.md"]);
     act(() => {

@@ -5,6 +5,36 @@ export type Row =
   | { kind: "entry"; entry: Entry; depth: number; parent: string }
   | { kind: "create"; dir: string; isDir: boolean; depth: number };
 
+type TreeRevealTarget = { path: string; parents: string[]; unloadedFolder?: string };
+
+/** ツリーが持つ表記で表示先を探す。表記違いの候補はファイルシステムでの確認が必要。 */
+export function findTreeRevealTarget(root: string | null, entries: Entry[], path: string): TreeRevealTarget | undefined {
+  if (!root) return;
+  const parts = norm(path).split("/");
+  const rootParts = norm(root).replace(/\/+$/, "").split("/");
+  const names = parts.slice(rootParts.length);
+  if (!names.length || rootParts.some((part, i) => part.toLowerCase() !== parts[i].toLowerCase())) return;
+
+  const parents: string[] = [];
+  for (const [i, name] of names.entries()) {
+    let entry = entries.find((item) => item.name === name);
+    if (!entry) {
+      const key = name.toLowerCase();
+      const matches = entries.filter((item) => item.name.toLowerCase() === key);
+      if (matches.length !== 1) return;
+      entry = matches[0];
+    }
+    if (i === names.length - 1) return { path: entry.path, parents };
+    if (!entry.is_dir) return;
+    parents.push(entry.path);
+    if (entry.loaded === false) {
+      const rest = names.slice(i + 1).join("/");
+      return { path: `${entry.path}/${rest}`, parents, unloadedFolder: entry.path };
+    }
+    entries = entry.children;
+  }
+}
+
 export function isFolderOpen(path: string, depth: number, open: Record<string, boolean>, expandTop: boolean) {
   return open[path] ?? (expandTop && depth === 0);
 }

@@ -458,14 +458,17 @@ function Preview({ id, path, content, scroller, onOpenLink, anchor, onAnchorScro
     if (btn) {
       e.preventDefault();
       const code = btn.parentElement?.querySelector("pre")?.textContent ?? "";
-      copyText(code).then(() => {
+      try {
+        await copyText(code);
         btn.textContent = "コピーしました";
         btn.classList.add("done");
-        window.setTimeout(() => {
-          btn.textContent = "コピー";
-          btn.classList.remove("done");
-        }, 1200);
-      });
+      } catch {
+        btn.textContent = "コピーできませんでした";
+      }
+      window.setTimeout(() => {
+        btn.textContent = "コピー";
+        btn.classList.remove("done");
+      }, 1200);
       return;
     }
     const a = target.closest("a, area");

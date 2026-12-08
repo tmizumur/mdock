@@ -60,6 +60,7 @@ export const watchFiles = (paths: string[]) => invoke<void>("watch_files", { pat
 /** 変更のあったフォルダだけ読み直す（フォルダごとの中身。消えていれば null） */
 export const readDirs = (dirs: string[], root: string, maxDepth?: number) =>
   invoke<(Entry[] | null)[]>("read_dirs", { dirs, root, maxDepth });
+export const isSameFile = (left: string, right: string) => invoke<boolean>("is_same_file", { left, right });
 
 export type Stat = { exists: boolean; is_dir: boolean; is_executable?: boolean; mtime: number; size: number };
 export const statPaths = (paths: string[]) => invoke<Stat[]>("stat_paths", { paths });
@@ -125,9 +126,12 @@ export async function copyText(text: string) {
     ta.value = text;
     ta.style.position = "fixed";
     ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    ta.parentNode?.removeChild(ta);
+    try {
+      document.body.appendChild(ta);
+      ta.select();
+      if (!document.execCommand("copy")) throw new Error("クリップボードにコピーできませんでした。");
+    } finally {
+      ta.remove();
+    }
   }
 }

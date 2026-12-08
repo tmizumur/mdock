@@ -7,6 +7,7 @@ import { beginDrag, useDrag } from "../lib/dnd";
 type Props = {
   paneId: string;
   pane: PaneState;
+  tabParents: ReadonlyMap<string, string>;
   actions?: ReactNode;
   onActivate: (idx: number) => void;
   onClose: (idx: number) => void;
@@ -18,7 +19,7 @@ type Props = {
  * ペインの上のタブ。中クリックで閉じる。
  * ドラッグで並べ替え・ほかのペインへ移動・ペインの端に落として分割（移動の処理は App の setDropHandler）。
  */
-export default function TabBar({ paneId, pane, actions, onActivate, onClose, onPin, onContextMenu }: Props) {
+export default function TabBar({ paneId, pane, tabParents, actions, onActivate, onClose, onPin, onContextMenu }: Props) {
   const drag = useDrag();
   const dropAt = drag.target?.type === "tabbar" && drag.target.paneId === paneId ? drag.target.index : null;
   const draggingId = drag.item?.kind === "tab" ? drag.item.tabId : null;
@@ -71,6 +72,8 @@ export default function TabBar({ paneId, pane, actions, onActivate, onClose, onP
         {pane.tabs.map((t, i) => {
           const dirty = isDirty(t);
           const preview = isPreview(t);
+          const name = tabTitle(t);
+          const parent = t.kind === "doc" ? tabParents.get(t.path) : undefined;
           return (
             <div
               key={t.id}
@@ -81,7 +84,7 @@ export default function TabBar({ paneId, pane, actions, onActivate, onClose, onP
               title={t.kind === "doc" ? t.path : `${t.left}\n↔ ${t.right}`}
               onPointerDown={(e) => {
                 if ((e.target as HTMLElement).closest(".tab-close")) return;
-                beginDrag(e, { kind: "tab", paneId, tabId: t.id, title: tabTitle(t) });
+                beginDrag(e, { kind: "tab", paneId, tabId: t.id, title: name });
               }}
               onMouseDown={(e) => {
                 if (e.button === 0) onActivate(i);
@@ -100,8 +103,9 @@ export default function TabBar({ paneId, pane, actions, onActivate, onClose, onP
                 onContextMenu(i, e.clientX, e.clientY);
               }}
             >
-              {t.kind === "doc" ? <TreeIcon icon={fileIcon(tabTitle(t))} /> : <GitCompare size={14} className="tree-icon" />}
-              <span className="tab-name">{tabTitle(t)}</span>
+              {t.kind === "doc" ? <TreeIcon icon={fileIcon(name)} /> : <GitCompare size={14} className="tree-icon" />}
+              <span className="tab-name">{name}</span>
+              {parent && <span className="tab-parent">{parent}</span>}
               {dirty && <span className="tab-dirty" aria-label="未保存の変更">●</span>}
               <button
                 className="tab-close"
