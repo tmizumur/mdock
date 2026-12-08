@@ -76,7 +76,7 @@ export function useReadVersions(ready: boolean, ws: Workspace, onError: (message
         if (tab?.kind === "diff" && tab.comparison === "previous" && !nextShown.has(tab.right)) {
           nextShown.set(tab.right, "diff");
         }
-        if (tab?.kind !== "doc" || tab.readError || tab.deleted) continue;
+        if (tab?.kind !== "doc" || tab.restore || tab.readError || tab.deleted) continue;
         nextShown.set(tab.path, "doc");
         if (tab.externalReadError || isDirty(tab)) continue;
         const last = readings.current.get(tab.path);

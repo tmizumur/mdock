@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type Entry, type Stat } from "./api";
-import { dirsToReread, indexTree, sameEntries, spliceTree } from "./liveReload";
+import { dirsToReread, indexTree, mergeRootEntries, sameEntries, spliceTree } from "./liveReload";
 
 const root = "/workspace";
 const docs = "/workspace/Docs";
@@ -31,7 +31,9 @@ describe("変更後に読み直すフォルダ", () => {
 
     expect(dirsToReread(root, index, changed.slice(0, 1), new Map())).toEqual([archive]);
     expect(dirsToReread(root, index, changed, new Map())).toEqual([docs]);
-    expect(dirsToReread(root, index, [`${root}/new.md`], new Map())).toBe("all");
+    expect(dirsToReread(root, index, [`${root}/new.md`], new Map())).toEqual([root]);
+    expect(dirsToReread(root, index, [sibling.path, ...changed], new Map())).toEqual([root, docs]);
+    expect(dirsToReread(root, index, [root], new Map())).toBe("all");
   });
 
   it("13 階層目の a と A を区別し、片方だけの通知でも両方の通知でも各フォルダを選ぶ", () => {
@@ -66,6 +68,15 @@ describe("変更後に読み直すフォルダ", () => {
 });
 
 describe("ツリーの部分更新", () => {
+  it("ルートの追加・削除を反映し、残ったフォルダの子と読み込み状態を使い回す", () => {
+    const shallow = { ...tree[0], children: [], loaded: false };
+    const added: Entry = { path: `${root}/new.md`, name: "new.md", is_dir: false, children: [] };
+    expect(mergeRootEntries(tree, [shallow, { ...sibling }])).toBe(tree);
+    const next = mergeRootEntries(tree, [shallow, added]);
+    expect(next).toEqual([tree[0], added]);
+    expect(next[0]).toBe(tree[0]);
+    expect(next[0].children[0]).toBe(tree[0].children[0]);
+  });
   it("入れ子のフォルダだけを差し替え、他の項目は同じ参照を使う", () => {
     const added: Entry = { path: `${archive}/notes.md`, name: "notes.md", is_dir: false, children: [] };
     const next = spliceTree(tree, archive, [added]);

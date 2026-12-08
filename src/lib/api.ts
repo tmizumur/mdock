@@ -88,6 +88,8 @@ export function resolvePath(baseFile: string, rel: string): string {
 
 export const loadSession = () => invoke<string | null>("load_session");
 export const saveSession = (json: string, requestId?: number) => invoke<void>("save_session", { json, requestId });
+export const loadSessionScrolls = () => invoke<string | null>("load_session_scrolls");
+export const saveSessionScrolls = (json: string) => invoke<void>("save_session_scrolls", { json });
 export const loadSettings = () => invoke<string | null>("load_settings");
 export const saveSettings = (json: string) => invoke<void>("save_settings", { json });
 export type ReadVersionWrite = { previous: string | null; status: "stored" | "too_large" | "write_failed"; notice?: string };

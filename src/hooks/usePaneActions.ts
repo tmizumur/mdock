@@ -6,6 +6,7 @@ import { copyText, printWindow, readCommitComparison } from "../lib/api";
 import { findTreeRevealTarget } from "../lib/fileTree";
 import { type Side } from "../lib/layout";
 import { RENDER_ALL, renderAllPending } from "../lib/markdown";
+import { loadRestoredTab } from "../lib/session";
 import { activeTab, COMPARE_EXTERNAL_AGAIN, comparisons, externalComparisonChanged, markExternalUpdate, tabTitle, textFormat } from "../lib/tabs";
 import { allTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
@@ -14,8 +15,8 @@ import { useTreeRevealTarget } from "./useTreeRevealTarget";
 import { type useWorkspace } from "./useWorkspace";
 
 export function usePaneActions(
-  { ws, wsRef, focusPane, updatePane, updateActiveTab, otherPane, splitTab, closeTab, closeOthers, closeTabsToRight, compareWithOther, openDiff, moveTab }:
-    Pick<ReturnType<typeof useWorkspace>, "ws" | "wsRef" | "focusPane" | "updatePane" | "updateActiveTab" | "otherPane" | "splitTab" | "closeTab" | "closeOthers" | "closeTabsToRight" | "compareWithOther" | "openDiff" | "moveTab">,
+  { ws, wsRef, apply, focusPane, updatePane, updateActiveTab, otherPane, splitTab, closeTab, closeOthers, closeTabsToRight, compareWithOther, openDiff, moveTab }:
+    Pick<ReturnType<typeof useWorkspace>, "ws" | "wsRef" | "apply" | "focusPane" | "updatePane" | "updateActiveTab" | "otherPane" | "splitTab" | "closeTab" | "closeOthers" | "closeTabsToRight" | "compareWithOther" | "openDiff" | "moveTab">,
   { root, tree, rootRef, treeRef }: Pick<ReturnType<typeof useFolder>, "root" | "tree" | "rootRef" | "treeRef">,
   { revealInTree, onError, previousVersion }: {
     revealInTree: (path: string) => void;
@@ -37,6 +38,12 @@ export function usePaneActions(
   const documentIn = (paneId: string, tabId: string) => {
     const tab = wsRef.current.panes[paneId]?.tabs.find((t) => t.id === tabId);
     return tab?.kind === "doc" && !tab.readError ? tab : undefined;
+  };
+  const loadDocument = async (paneId: string, tabId: string) => {
+    const tab = documentIn(paneId, tabId);
+    if (tab?.restore) await loadRestoredTab(tab, apply);
+    const current = documentIn(paneId, tabId);
+    return current?.restore ? undefined : current;
   };
 
   const compareExternal = (paneId: string, tabId: string) => {
@@ -72,7 +79,7 @@ export function usePaneActions(
   };
 
   const comparePrevious = async (paneId: string, tabId: string) => {
-    const tab = documentIn(paneId, tabId);
+    const tab = await loadDocument(paneId, tabId);
     if (!tab || tab.deleted || tab.externalReadError) return;
     try {
       const current = tab.external?.text ?? tab.saved;
@@ -92,7 +99,7 @@ export function usePaneActions(
   };
 
   const compareCommit = async (paneId: string, tabId: string) => {
-    const tab = documentIn(paneId, tabId);
+    const tab = await loadDocument(paneId, tabId);
     if (!tab || tab.deleted) return;
     try {
       const { committed, current } = await readCommitComparison(tab.path, tab.force);
@@ -168,14 +175,17 @@ export function usePaneActions(
    */
   const printPane = async (i: string) => {
     const p = wsRef.current.panes[i];
-    const t = p && activeTab(p);
-    if (t?.kind !== "doc" || t.readError) return;
+    const tab = p && activeTab(p);
+    const t = tab?.kind === "doc" && await loadDocument(i, tab.id);
+    const current = wsRef.current.panes[i];
+    if (!t || !current || activeTab(current)?.id !== t.id) return;
     focusPane(i);
     if (t.mode === "edit") updateActiveTab(i, (x) => (x.kind === "doc" ? { ...x, mode: "view" } : x));
     await new Promise((r) => setTimeout(r, 150));
     window.dispatchEvent(new CustomEvent(RENDER_ALL, { detail: i }));
     const body = document.querySelector<HTMLElement>(`.pane[data-pane="${i}"] .markdown-body`);
     if (body) await renderAllPending(body);
+    if (body && !body.isConnected) return;
     try {
       await printWindow();
     } catch {

@@ -17,6 +17,7 @@ type Props = {
   find: FindState;
   setFind: (f: (s: FindState) => FindState) => void;
   onOutline: (outline: OutlineState) => void;
+  onRendered?: () => void;
   onOpenLink: (path: string, anchor?: string, newTab?: boolean) => void;
   /** スクロールする要素（編集＋プレビューの同期で使う） */
   scrollerRef?: React.RefObject<HTMLDivElement | null>;
@@ -25,10 +26,11 @@ type Props = {
 
 const restoredScrolls = new WeakSet<NonNullable<DocTab["scrollTo"]>>();
 const isRendering = (el: HTMLElement) => !!el.querySelector(".markdown-body[data-rendering]");
+const isWaitingForPreview = (el: HTMLElement) => !!el.querySelector(".markdown-body[data-parsing]:empty");
 const atEnd = (el: HTMLElement) => el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 8 && !isRendering(el);
 
 /** プレビューと、右端の帯・検索バーをまとめたもの */
-export default function PreviewPane({ id, tab, initialScroll, onScroll, onScrollRestored, find, setFind, onOutline, onOpenLink, scrollerRef, eager }: Props) {
+export default function PreviewPane({ id, tab, initialScroll, onScroll, onScrollRestored, find, setFind, onOutline, onRendered, onOpenLink, scrollerRef, eager }: Props) {
   const own = useRef<HTMLDivElement>(null);
   const body = scrollerRef ?? own;
   const [version, setVersion] = useState(0);
@@ -38,17 +40,21 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
   const jumpedIndex = jumped ? headings.indexOf(jumped.heading) : -1;
 
   const restoreTimer = useRef<number>(undefined);
-  const cancelRestore = useCallback(() => window.clearTimeout(restoreTimer.current), []);
+  const initialPosition = useRef(initialScroll);
+  const cancelRestore = useCallback(() => {
+    initialPosition.current = 0;
+    window.clearTimeout(restoreTimer.current);
+  }, []);
+  useLayoutEffect(() => () => window.clearTimeout(restoreTimer.current), []);
   // タブを開いたときに前回のスクロール位置へ戻す。図や色付けで高さが変わるので少し後にもう一度。
   useLayoutEffect(() => {
     const el = body.current;
-    if (el && initialScroll) {
-      el.scrollTop = initialScroll;
-      restoreTimer.current = window.setTimeout(() => (el.scrollTop = initialScroll), 300);
-    }
-    return cancelRestore;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const top = initialPosition.current;
+    if (!el || !top || isWaitingForPreview(el)) return;
+    initialPosition.current = 0;
+    el.scrollTop = top;
+    restoreTimer.current = window.setTimeout(() => (el.scrollTop = top), 300);
+  }, [body, version]);
 
   // 末尾まで読んでいるときは、外部で追記されたら末尾に付いていく（ログのように）
   const stick = useRef(false);
@@ -61,7 +67,7 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
   useLayoutEffect(() => {
     const el = body.current;
     const request = tab.scrollTo;
-    if (!el || !request || restoredScrolls.has(request)) return;
+    if (!el || !request || isWaitingForPreview(el) || restoredScrolls.has(request)) return;
     restoredScrolls.add(request);
     cancelRestore();
     // 長い文書を少しずつ描いている途中なら、戻り先まで届くよう残りを先に描く
@@ -75,7 +81,7 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
         if (el.scrollTop === restored) el.scrollTop = request.top;
       }, 300);
     }
-  }, [body, cancelRestore, onScroll, onScrollRestored, tab.scrollTo]);
+  }, [body, cancelRestore, onScroll, onScrollRestored, tab.scrollTo, version]);
 
   const scrollTo = useCallback((top: number) => {
     if (body.current) body.current.scrollTop = top;
@@ -125,7 +131,10 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
           eagerOnMount={initialScroll > 0}
           find={find.open ? { query: find.query, index: find.index } : undefined}
           onFindResult={setResult}
-          onRendered={() => setVersion((v) => v + 1)}
+          onRendered={() => {
+            setVersion((v) => v + 1);
+            onRendered?.();
+          }}
           immediate={tab.content === tab.saved}
           liveUpdate={tab.liveUpdate}
           followTail={!scrollerRef}

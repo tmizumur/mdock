@@ -9,6 +9,7 @@ import { type PresetLayout, type Side, PRESET_COUNT, leaves, newNodeId, setSizes
 import { locateSearchMatch, type SearchLocation } from "../lib/folderSearch";
 import { type NavLocation, type NavState, emptyNav, goBack, goForward, recordNav } from "../lib/navHistory";
 import { createOpenRequests } from "../lib/openRequests";
+import { invalidateRestoringTab, loadRestoredTab } from "../lib/session";
 import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, type TabScroll, activeTab, COMPARE_EXTERNAL_AGAIN, emptyPane, externalComparisonChanged, isDirty, isPreview, markExternalUpdate, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
 import { type Workspace, activeAfterRemove, allTabs, cloneTab, closeTabIn, dropIfEmpty, mapPanes, mapTabs, newPaneId, resetLayoutIn, toggleSplitIn } from "../lib/workspace";
 
@@ -217,15 +218,17 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
         // 検索の更新がタブの監視による再読み込みより先に終わることがある。
         const before = pane.tabs[k];
         if (before.kind !== "doc") return;
-        const { info, error } = await readTextResult(path, before.force);
+        if (before.restore) await loadRestoredTab(before, apply);
+        const result = before.restore ? undefined : await readTextResult(path, before.force);
         const current = wsRef.current.panes[id];
         if (requestStatus() !== "latest" || !current) return;
         const index = current.tabs.findIndex((t) => t.id === before.id);
         const tab = current.tabs[index];
         if (tab?.kind !== "doc" || tab.path !== path) return;
         const unchanged = sameDocDiskState(before, tab);
-        if (unchanged && error) searchError = error.message;
-        const reloaded = unchanged && info ? markExternalUpdate(tab, receiveDocText(tab, info)) : tab;
+        if (unchanged && result?.error) searchError = result.error.message;
+        if (before.restore && tab.readError) searchError = tab.readError.message;
+        const reloaded = unchanged && result?.info ? markExternalUpdate(tab, receiveDocText(tab, result.info)) : tab;
         from = navLocation(id);
         updatePane(id, (p) => withLocation(p, index, reloaded));
       } else {
@@ -296,11 +299,14 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
   const saving = useRef(new Set<string>());
   /** タブを保存する。同じファイルを開いているほかのタブ（未編集のもの）にも反映する */
   const saveTab = useCallback(async (tabId: string, signal?: AbortSignal): Promise<boolean> => {
+    const pending = allTabs(wsRef.current).find((x) => x.id === tabId);
+    if (pending?.restore && isDirty(pending)) await loadRestoredTab(pending, apply, signal);
+    if (signal?.aborted) return false;
     const tabs = allTabs(wsRef.current);
     const t = tabs.find((x) => x.id === tabId);
     if (!t || t.kind !== "doc") return true;
     if (!isDirty(t)) return true;
-    if (t.readError) {
+    if (t.readError || t.restore) {
       setError("保存できませんでした。最初にファイルを読み込んでください。");
       return false;
     }
@@ -379,6 +385,10 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     const result = { info: { text, encoding: format.encoding ?? "UTF-8", bom: format.bom ?? false, lossy: false, diskStamp } };
     apply((w) =>
       mapTabs(w, (x): Tab => {
+        if (x.restore) {
+          if (x.kind === "doc" ? x.path === t.path : x.left === t.path || x.right === t.path) invalidateRestoringTab(x);
+          return x;
+        }
         if (x.kind === "doc" && x.path === t.path) {
           if (x.id === tabId) return { ...x, saved: text, ...clear };
           return receiveDocText(x, result.info);
@@ -539,16 +549,26 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
   /** このタブと、隣のペインで開いているファイルの差分を新しいタブで開く */
   const compareWithOther = (paneId: string, tabIdx: number) => {
     const op = otherPane(paneId);
-    const a = wsRef.current.panes[paneId]?.tabs[tabIdx];
-    const b = op ? activeTab(wsRef.current.panes[op]) : undefined;
-    if (a?.kind !== "doc" || a.readError || b?.kind !== "doc" || b.readError) return;
-    openDiff(paneId, a.id, {
-      left: a.path, right: b.path, leftText: a.content, rightText: b.content,
-      reads: {
-        left: { force: a.force, error: a.deleted ? parseFileError({ code: "not_found" }) : undefined },
-        right: { force: b.force, error: b.deleted ? parseFileError({ code: "not_found" }) : undefined },
-      },
-    });
+    const aId = wsRef.current.panes[paneId]?.tabs[tabIdx]?.id;
+    const findTabs = () => [
+      wsRef.current.panes[paneId]?.tabs.find((t) => t.id === aId),
+      op ? activeTab(wsRef.current.panes[op] ?? emptyPane()) : undefined,
+    ];
+    const [left, right] = findTabs();
+    if (left?.kind !== "doc" || right?.kind !== "doc") return;
+    const compare = () => {
+      const [a, b] = findTabs();
+      if (a?.kind !== "doc" || a.readError || a.restore || b?.kind !== "doc" || b.readError || b.restore || b.id !== right.id) return;
+      openDiff(paneId, a.id, {
+        left: a.path, right: b.path, leftText: a.content, rightText: b.content,
+        reads: {
+          left: { force: a.force, error: a.deleted ? parseFileError({ code: "not_found" }) : undefined },
+          right: { force: b.force, error: b.deleted ? parseFileError({ code: "not_found" }) : undefined },
+        },
+      });
+    };
+    if (left.restore || right.restore) void Promise.all([loadRestoredTab(left, apply), loadRestoredTab(right, apply)]).then(compare);
+    else compare();
   };
 
   const newPresetIds = (w: Workspace, count: number) => ({
@@ -581,7 +601,15 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     apply((w) =>
       mapPanes(w, (p) => ({
         ...p,
-        tabs: p.tabs.map((t): Tab => (t.kind === "doc" ? { ...t, path: move(t.path) } : { ...t, left: move(t.left), right: move(t.right) })),
+        tabs: p.tabs.map((t): Tab => {
+          if (t.kind === "doc") {
+            const path = move(t.path);
+            return path === t.path ? t : { ...t, path, restore: t.restore && { ...t.restore, path } };
+          }
+          const left = move(t.left);
+          const right = move(t.right);
+          return left === t.left && right === t.right ? t : { ...t, left, right, restore: t.restore && { ...t.restore, left, right } };
+        }),
       })),
     );
   };
