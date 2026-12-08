@@ -3,9 +3,12 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { clearMocks, mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
 import Preview from "./Preview";
 
-it("プレビューのリンクを優先し、拡大表示中のキー操作とフォーカスを管理する", () => {
+it("プレビューのリンクを優先し、拡大表示中のキー操作とフォーカスを管理する", async () => {
+  mockConvertFileSrc("macos");
+  mockIPC(vi.fn());
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", class {
     observe() {}
@@ -34,13 +37,21 @@ it("プレビューのリンクを優先し、拡大表示中のキー操作と�
       "```mermaid\nflowchart LR\nA --> B\n```",
     ].join("\n\n");
     act(() => root.render(<Preview id="preview" path="/note.md" content={content} immediate scroller={{ current: null }} onOpenLink={vi.fn()} />));
+    const [loadImage, loadLinkedImage] = host.querySelectorAll<HTMLButtonElement>(".remote-image-load");
     const scroll = vi.fn();
     host.querySelector("h1")!.scrollIntoView = scroll;
+    expect(host.querySelector("img[src]")).toBeNull();
+    await act(() => loadLinkedImage.click());
+    expect(scroll).not.toHaveBeenCalled();
     act(() => host.querySelector<HTMLImageElement>('img[alt="リンク"]')!.click());
     expect(scroll).toHaveBeenCalledOnce();
     expect(dialog()).toBeNull();
 
+    loadImage.focus();
+    await act(() => loadImage.click());
     const image = host.querySelector<HTMLImageElement>('img[alt="画像"]')!;
+    expect(image.src).toMatch(/^mdock-image:/);
+    expect(document.activeElement).toBe(image);
     act(() => image.click());
     expect(dialog()?.querySelector("img")?.src).toBe(image.src);
     expect(document.activeElement).toBe(dialog()?.querySelector("button"));
@@ -69,6 +80,7 @@ it("プレビューのリンクを優先し、拡大表示中のキー操作と�
     window.removeEventListener("keydown", shortcuts);
     Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
     Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+    clearMocks();
     vi.unstubAllGlobals();
   }
 });

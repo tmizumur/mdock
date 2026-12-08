@@ -2354,6 +2354,8 @@ dependencies = [
  "libc",
  "notify",
  "regex",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

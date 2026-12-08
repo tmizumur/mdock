@@ -362,6 +362,7 @@ button.outline-toggle:hover { color: var(--fg); }
 .markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 6px 12px; }
 .markdown-body th { background: var(--bg-side); }
 .markdown-body img { max-width: 100%; }
+.remote-image-load { max-width: 100%; overflow-wrap: anywhere; }
 .markdown-body :is(img:not(a img), .mermaid-block svg:not(svg svg, a svg)) { cursor: zoom-in; }
 .markdown-body hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
 .markdown-body li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.3em; }

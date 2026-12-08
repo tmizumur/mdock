@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
-import { clearMocks, mockConvertFileSrc } from "@tauri-apps/api/mocks";
+import { clearMocks, mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FILES_CHANGED } from "../lib/liveReload";
 import { renderAllPending } from "../lib/markdown";
-import type { MarkdownRequest, MarkdownResponse, ParsedChunk } from "../lib/markdownWorker";
+import { createMarkdownProcessor, type MarkdownRequest, type MarkdownResponse, type ParsedChunk } from "../lib/markdownWorker";
 import { CHANGE_HIGHLIGHT_MS } from "../lib/previewChanges";
+import { DEFAULT_SETTINGS, SettingsProvider, useSettings } from "../lib/settings";
 import { type DocTab, markExternalUpdate } from "../lib/tabs";
 import Preview from "./Preview";
 import PreviewPane from "./PreviewPane";
@@ -30,8 +31,8 @@ describe("Markdown プレビュー", () => {
     root = createRoot(host);
   });
 
-  afterEach(() => {
-    act(() => root.unmount());
+  afterEach(async () => {
+    await act(() => root.unmount());
     host.remove();
     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
     scrollIntoView.mockClear();
@@ -121,13 +122,71 @@ describe("Markdown プレビュー", () => {
     const refreshed = src("猫");
     expect(refreshed).toMatch(/^asset:\/\/localhost\/[^?]+\?v=\d+$/);
     expect(src("生 HTML")).toBe(other);
-    expect(src("外部")).toBe("https://example.com/image.png");
+    expect(src("外部")).toBeUndefined();
 
     show(content + "\n\n追記");
     expect(src("猫")).toBe(refreshed);
     change("/workspace/images/猫 photo.png", "/workspace/images/other.png");
     expect(src("猫")).not.toBe(refreshed);
     expect(src("生 HTML")).toMatch(/\?v=\d+$/);
+  });
+
+  it("外部画像は押したものだけを取得し、設定を変えると開いているプレビューに反映する", async () => {
+    mockConvertFileSrc("macos");
+    const ipc = vi.fn();
+    mockIPC(ipc, { shouldMockEvents: true });
+    const text = [
+      "[![猫](https://one.example/cat.png)](https://link.example)",
+      '<picture><source srcset="//two.example/large.png 2x"><img src="./fallback.png" srcset="http://two.example/base.png 1x" alt="写真"></picture>',
+      "![手元の写真](./local.png)",
+    ].join("\n\n");
+    function WithSettings() {
+      const { update } = useSettings();
+      return <>
+        <button id="always" onClick={() => update({ remoteImages: "always" })}>いつも読み込む</button>
+        <button id="on-click" onClick={() => update({ remoteImages: "on-click" })}>押したら読み込む</button>
+        <Preview id="preview" path="/workspace/note.md" content={text} scroller={scroller} onOpenLink={onOpenLink} />
+      </>;
+    }
+    const buttons = () => [...host.querySelectorAll<HTMLButtonElement>(".markdown-body .remote-image-load")];
+    const imageSrc = (alt: string) => host.querySelector(`img[alt="${alt}"]`)?.getAttribute("src");
+    const localFallback = "asset://localhost/%2Fworkspace%2Ffallback.png";
+    const remoteUrl = (src: string) => {
+      const proxy = new URL(src);
+      expect(proxy.protocol).toBe("mdock-image:");
+      return proxy.searchParams.get("url");
+    };
+
+    await act(() => root.render(<SettingsProvider initial={DEFAULT_SETTINGS}><WithSettings /></SettingsProvider>));
+    expect(buttons()).toHaveLength(2);
+    expect(host.querySelectorAll(".markdown-body [src]")).toHaveLength(2);
+    expect(host.querySelector(".markdown-body [srcset]")).toBeNull();
+    expect(imageSrc("写真")).toBe(localFallback);
+    expect(imageSrc("手元の写真")).toBe("asset://localhost/%2Fworkspace%2Flocal.png");
+    expect(ipc).not.toHaveBeenCalledWith("register_remote_image_key", expect.anything());
+
+    await act(() => buttons()[0].click());
+    expect(buttons()).toHaveLength(1);
+    expect(remoteUrl(imageSrc("猫")!)).toBe("https://one.example/cat.png");
+    expect(imageSrc("写真")).toBe(localFallback);
+    expect(host.querySelector(".markdown-body [srcset]")).toBeNull();
+    expect(ipc).toHaveBeenCalledWith("register_remote_image_key", { key: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(ipc).not.toHaveBeenCalledWith("plugin:opener|open_url", expect.anything());
+
+    await act(() => host.querySelector<HTMLButtonElement>("#always")!.click());
+    expect(buttons()).toHaveLength(0);
+    expect(host.querySelectorAll('img[alt="写真"]')).toHaveLength(1);
+    const [imageCandidate] = host.querySelector("picture img")!.getAttribute("srcset")!.split(" ");
+    expect(remoteUrl(imageCandidate)).toBe("http://two.example/base.png");
+    const [source, descriptor] = host.querySelector("picture source")!.getAttribute("srcset")!.split(" ");
+    expect(remoteUrl(source)).toBe("https://two.example/large.png");
+    expect(descriptor).toBe("2x");
+
+    await act(() => host.querySelector<HTMLButtonElement>("#on-click")!.click());
+    expect(buttons()).toHaveLength(2);
+    expect(host.querySelectorAll(".markdown-body [src]")).toHaveLength(2);
+    expect(host.querySelector(".markdown-body [srcset]")).toBeNull();
+    expect(imageSrc("写真")).toBe(localFallback);
   });
 
   it("別タブを表示している間の画像変更を、元のタブに戻ったときに反映する", () => {
@@ -175,6 +234,16 @@ describe("Markdown プレビュー", () => {
     beforeEach(() => {
       workers.length = 0;
       vi.stubGlobal("Worker", TestWorker);
+    });
+
+    it("Worker の解析結果でも外部画像の src や srcset をプレビューに入れない", async () => {
+      show(`${long("長文")}\n\n![図](https://remote.example/image.png)\n\n<img srcset="https://raw.example/image.png 1x">`);
+      const worker = workers[0];
+      const output = await createMarkdownProcessor()(worker.postMessage.mock.calls[0][0]);
+      if (output.kind !== "preview") throw new Error("プレビューの解析結果がありません");
+      await worker.reply(output.id, output.chunks);
+      expect(host.querySelectorAll("button.remote-image-load")).toHaveLength(2);
+      expect(host.querySelector("[src], [srcset]")).toBeNull();
     });
 
     it("連続追記は最新の本文にまとめ、変わらない塊は残して生 HTML だけを無害化する", async () => {

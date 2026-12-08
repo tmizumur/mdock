@@ -4,6 +4,7 @@ import { loadSettings, saveSettings } from "./api";
 
 export type DocWidth = "normal" | "wide" | "full";
 export type EditorFont = "mono" | "sans" | "serif";
+export type RemoteImages = "on-click" | "always";
 
 /** アプリ全体の設定（ペインやファイルごとではない）。settings.json に保存する。 */
 export type Settings = {
@@ -11,6 +12,8 @@ export type Settings = {
   fontSize: number;
   /** プレビュー本文の幅 */
   width: DocWidth;
+  /** ネット上の画像を読み込むタイミング */
+  remoteImages: RemoteImages;
   /** エディタとプレビューのコードブロックを折り返す */
   wrap: boolean;
   /** 画面のアニメーションを表示する */
@@ -30,6 +33,7 @@ export type Settings = {
 export const DEFAULT_SETTINGS: Settings = {
   fontSize: 15,
   width: "normal",
+  remoteImages: "on-click",
   wrap: true,
   animations: true,
   statusBar: true,
@@ -43,6 +47,7 @@ export const FONT_MAX = 28;
 
 export const WIDTH_LABEL: Record<DocWidth, string> = { normal: "標準", wide: "広い", full: "全幅" };
 export const EDITOR_FONT_LABEL: Record<EditorFont, string> = { mono: "等幅", sans: "ゴシック", serif: "明朝" };
+export const REMOTE_IMAGES_LABEL: Record<RemoteImages, string> = { "on-click": "押したら読み込む（標準）", always: "いつも読み込む" };
 
 type Ctx = {
   settings: Settings;
@@ -56,6 +61,7 @@ function withDefaults(saved: Partial<Settings>): Settings {
   for (const key of Object.keys(next) as (keyof Settings)[]) {
     if (typeof saved[key] === typeof next[key]) Object.assign(next, { [key]: saved[key] });
   }
+  if (next.remoteImages !== "always") next.remoteImages = DEFAULT_SETTINGS.remoteImages;
   return next;
 }
 

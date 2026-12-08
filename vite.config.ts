@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import tauriConfig from "./src-tauri/tauri.conf.json";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
@@ -18,6 +19,7 @@ export default defineConfig(() => ({
     port: 1420,
     strictPort: true,
     host: host || false,
+    headers: { "Content-Security-Policy": tauriConfig.app.security.csp.split("; ").find((directive) => directive.startsWith("img-src "))! },
     hmr: host
       ? {
           protocol: "ws",
