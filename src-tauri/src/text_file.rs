@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const READ_LIMIT: u64 = 5 * 1024 * 1024;
+pub(super) const READ_LIMIT: u64 = 5 * 1024 * 1024;
 const FORCE_LIMIT: u64 = 100 * 1024 * 1024;
 const SAVE_TEMP_MARKER: &str = ".mdock-tmp-";
 
@@ -33,7 +33,7 @@ pub(crate) fn is_save_temp(name: &OsStr) -> bool {
 #[derive(Debug, Serialize)]
 pub(crate) struct FileError {
     code: &'static str,
-    message: String,
+    pub(super) message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,8 +171,28 @@ fn check_size(size: u64, limit: u64) -> Result<(), FileError> {
 }
 
 pub(crate) fn read(path: &Path, force: bool) -> Result<TextInfo, FileError> {
+    let (bytes, disk_stamp) = read_bytes(path, force, true)?;
+    let decoded = decode(&bytes)?;
+    Ok(TextInfo {
+        text: decoded.text.into_owned(),
+        encoding: decoded.encoding,
+        bom: decoded.bom,
+        lossy: decoded.lossy,
+        disk_stamp,
+    })
+}
+
+pub(super) fn read_bytes(
+    path: &Path,
+    force: bool,
+    follow_links: bool,
+) -> Result<(Vec<u8>, DiskStamp), FileError> {
     let limit = if force { FORCE_LIMIT } else { READ_LIMIT };
-    let metadata = fs::metadata(path)?;
+    let metadata = if follow_links {
+        fs::metadata(path)?
+    } else {
+        fs::symlink_metadata(path)?
+    };
     check_file(&metadata)?;
     check_size(metadata.len(), limit)?;
 
@@ -182,7 +202,8 @@ pub(crate) fn read(path: &Path, force: bool) -> Result<TextInfo, FileError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        let no_follow = if follow_links { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(libc::O_NONBLOCK | no_follow);
     }
     let file = options.open(path)?;
     let opened = file.metadata()?;
@@ -198,14 +219,7 @@ pub(crate) fn read(path: &Path, force: bool) -> Result<TextInfo, FileError> {
     if size > limit {
         check_size(size.max(reader.get_ref().metadata()?.len()), limit)?;
     }
-    let decoded = decode(&bytes)?;
-    Ok(TextInfo {
-        text: decoded.text.into_owned(),
-        encoding: decoded.encoding,
-        bom: decoded.bom,
-        lossy: decoded.lossy,
-        disk_stamp,
-    })
+    Ok((bytes, disk_stamp))
 }
 
 fn detect(bytes: &[u8]) -> &'static Encoding {
@@ -385,9 +399,17 @@ fn save_parent(target: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-struct SaveTemp {
+pub(super) struct SaveTemp {
     path: PathBuf,
     keep: bool,
+}
+
+impl SaveTemp {
+    pub(super) fn rename_to(&mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.keep = true;
+        Ok(())
+    }
 }
 
 impl Drop for SaveTemp {
@@ -398,7 +420,10 @@ impl Drop for SaveTemp {
     }
 }
 
-fn create_save_temp(target: &Path, options: &OpenOptions) -> io::Result<(SaveTemp, File)> {
+pub(super) fn create_save_temp(
+    target: &Path,
+    options: &OpenOptions,
+) -> io::Result<(SaveTemp, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let filename = target
         .file_name()
@@ -531,8 +556,7 @@ fn replace_with(
         }
     }
     if !installed {
-        fs::rename(&temp.path, target)?;
-        temp.keep = true;
+        temp.rename_to(target)?;
     }
     drop(temp);
     let _ = File::open(save_parent(target)).and_then(|dir| dir.sync_all());

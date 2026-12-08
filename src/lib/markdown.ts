@@ -131,7 +131,7 @@ export function loadMath(): Promise<void> {
         md.renderer.rules[name] = (tokens, idx, options, env, self) => {
           const html = render(tokens, idx, options, env, self);
           const token = tokens[idx];
-          return token.map && token.level === 0
+          return token.map
             ? html.replace(/^<p(?= class="katex-block\b)/, `<p${sourceLineAttrs(token.map)}`)
             : html;
         };
@@ -293,7 +293,7 @@ function headingText(inline: Token) {
 }
 
 // ブロック要素に元の Markdown の行番号を付ける（スクロール同期用）
-for (const name of ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open", "table_open", "blockquote_open", "alert_open", "hr", "html_block", "code_block"]) {
+for (const name of ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open", "list_item_open", "table_open", "blockquote_open", "alert_open", "hr", "html_block", "code_block"]) {
   const orig = md.renderer.rules[name];
   md.renderer.rules[name] = (tokens, idx, options, env, self) => {
     const t = tokens[idx];
@@ -301,10 +301,10 @@ for (const name of ["paragraph_open", "heading_open", "bullet_list_open", "order
       t.attrSet("data-heading-name", headingText(tokens[idx + 1]));
       if (t.level !== 0) t.attrSet("data-heading-line", String(t.map[0]));
     }
-    if (t.map && t.level === 0) {
+    if (t.map) {
       if (name === "html_block") {
         const html = orig ? orig(tokens, idx, options, env, self) : t.content;
-        return `<div${sourceLineAttrs(t.map)}>${html}</div>`;
+        return t.level === 0 ? `<div${sourceLineAttrs(t.map)}>${html}</div>` : html;
       }
       t.attrSet("data-line", String(t.map[0]));
       t.attrSet("data-line-end", String(t.map[1]));

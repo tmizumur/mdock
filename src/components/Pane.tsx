@@ -8,7 +8,7 @@ import type { EditorHandle } from "./Editor";
 import type { OutlineState } from "./Outline";
 import { type FileError, norm } from "../lib/api";
 import { markdownHeadings } from "../lib/markdown";
-import { type DiffSide, type DocTab, type PaneState, type ViewMode, activeTab, isDirty } from "../lib/tabs";
+import { type DiffSide, type DocTab, type PaneState, type ViewMode, activeTab, isDirty, tabTitle } from "../lib/tabs";
 import { useDrag } from "../lib/dnd";
 import { editorTopLine, previewTopLine, scrollEditorToLine, scrollPreviewToLine } from "../lib/scrollSync";
 
@@ -43,6 +43,7 @@ type Props = {
   onMode: (mode: ViewMode) => void;
   onSave: () => void;
   onRetryRead: (tabId: string, force: boolean, side?: DiffSide) => void;
+  onCompareExternal: (tabId: string) => void;
   /** 外部で変更された内容を読み込む（自分の未保存の変更は捨てる） */
   onReloadExternal: () => void;
   /** 外部の変更を読み込まず、自分の変更を保持する */
@@ -136,7 +137,7 @@ export default function Pane(props: Props) {
       {tab && (
         <header className="pane-header">
           <nav className="crumbs" aria-label="パンくず" title={doc?.path}>
-            {(tab.kind === "diff" ? [`${tab.left} ↔ ${tab.right}`] : pathCrumbs).map((part, i) => (
+            {(tab.kind === "diff" ? [tab.comparison ? tabTitle(tab) : `${tab.left} ↔ ${tab.right}`] : pathCrumbs).map((part, i) => (
               <span className="crumb" key={i}>
                 {i > 0 && <ChevronRight size={12} aria-hidden="true" />}
                 <span>{part}</span>
@@ -171,6 +172,7 @@ export default function Pane(props: Props) {
         <div className="file-notice" role="status">
           外部で変更されました
           <span className="spacer" />
+          <button className="btn" onClick={() => props.onCompareExternal(doc.id)}>違いを見る</button>
           <button className="btn" onClick={props.onReloadExternal} title="外部の内容を読み込みます（未保存の変更は失われます）">
             再読み込み
           </button>

@@ -2,6 +2,7 @@
 
 import { type LayoutNode, type PresetLayout, PRESET_COUNT, leaves as leavesOf, presetLayout, validLayout } from "./layout";
 import { type DiskStamp, type FileError, type TextFormat, type TextInfo, type TextReadResult, dirname, norm } from "./api";
+import { type PreviewUpdate, nextPreviewUpdate } from "./previewChanges";
 
 import type { SearchLocation } from "./folderSearch";
 
@@ -41,12 +42,23 @@ export type DocTab = {
   deleted?: boolean;
   /** 未保存の変更があるときに、外部で書き換わった内容（再読み込みするか確認する） */
   external?: TextInfo;
+  /** 「違いを見る」を開いたときの外部の版。差分タブを閉じても確定するまで保つ。 */
+  comparedExternal?: TextInfo;
   /** 外部で変更されたファイルを読み直せなかった理由 */
   externalReadError?: FileError;
+  /** 再読み込みで変わった箇所（セッションには保存しない）。 */
+  liveUpdate?: PreviewUpdate;
 };
 
 export type DiffSide = "left" | "right";
 export type DiffRead = { force?: boolean; error?: FileError };
+export const comparisons = {
+  previous: { title: "前回読んだ版との差分", left: "前回読んだ版", right: "現在の版" },
+  external: { title: "外部の変更との差分", left: "自分の編集", right: "外部の変更" },
+  commit: { title: "コミットとの差分", left: "最後のコミット", right: "現在のファイル" },
+} as const;
+export type Comparison = keyof typeof comparisons;
+
 export type DiffTab = {
   id: string;
   kind: "diff";
@@ -54,6 +66,8 @@ export type DiffTab = {
   right: string;
   leftText: string;
   rightText: string;
+  /** この比較を開いた時点の内容。監視やセッションの復元で読み直さない。 */
+  comparison?: Comparison;
   expanded?: number[];
   reads?: Partial<Record<DiffSide, DiffRead>>;
 };
@@ -68,18 +82,31 @@ export function sameDocDiskState(a: DocTab, b: DocTab): boolean {
     a.lossy === b.lossy && a.force === b.force && a.deleted === b.deleted;
 }
 
+function sameTextInfo(a: TextInfo | undefined, b: TextInfo): boolean {
+  return a?.text === b.text && a.encoding === b.encoding && a.bom === b.bom && a.lossy === b.lossy &&
+    sameStamp(a.diskStamp, b.diskStamp);
+}
+
+export const externalComparisonChanged = (tab: DocTab) =>
+  !!tab.external && !!tab.comparedExternal && !sameTextInfo(tab.comparedExternal, tab.external);
+
+export const COMPARE_EXTERNAL_AGAIN = "比較したあとにファイルが更新されました。「違いを見る」で最新の内容を確認してください。";
+
 /** ディスクから読み直した内容を、未保存の変更を残しながら反映する。 */
 export function receiveDocText(tab: DocTab, info: TextInfo, force = tab.force): DocTab {
   const { text } = info;
   const format = textFormat(info);
-  const clear = { ...format, force, deleted: false, readError: undefined, external: undefined, externalReadError: undefined };
+  const clear = { ...format, force, deleted: false, readError: undefined, external: undefined, comparedExternal: undefined, externalReadError: undefined };
   const bomEdited = tab.savedBom !== undefined && tab.savedBom !== !!tab.bom;
   const sameBaseBom = bomEdited ? tab.savedBom === info.bom : tab.bom === format.bom;
   const settled = !tab.deleted && !tab.readError && !tab.external && !tab.externalReadError && tab.force === force &&
     tab.encoding === format.encoding && sameBaseBom && tab.lossy === format.lossy &&
     sameStamp(tab.diskStamp, info.diskStamp);
   if (!isDirty(tab)) {
-    return text === tab.saved && settled ? tab : { ...tab, ...clear, content: text, saved: text };
+    return text === tab.saved && settled ? tab : {
+      ...tab, ...clear, content: text, saved: text,
+      ...(text !== tab.content ? { liveUpdate: undefined } : {}),
+    };
   }
   if (text === tab.content && !tab.readError && (!bomEdited || info.bom === !!tab.bom)) {
     return { ...tab, ...clear, saved: text, savedBom: undefined };
@@ -87,14 +114,17 @@ export function receiveDocText(tab: DocTab, info: TextInfo, force = tab.force): 
   if (text === tab.saved && (!bomEdited || info.bom === tab.savedBom)) {
     return settled ? tab : { ...tab, ...clear, bom: bomEdited ? tab.bom : format.bom };
   }
-  const external = tab.external;
-  return !tab.deleted && !tab.readError && !tab.externalReadError && tab.force === force && external?.text === text &&
-    external.encoding === info.encoding && external.bom === info.bom && external.lossy === info.lossy &&
-    sameStamp(external.diskStamp, info.diskStamp)
+  return !tab.deleted && !tab.readError && !tab.externalReadError && tab.force === force && sameTextInfo(tab.external, info)
     ? tab : { ...tab, force, external: info, deleted: false, readError: undefined, externalReadError: undefined };
 }
 
+export function markExternalUpdate(before: DocTab, after: DocTab): DocTab {
+  if (before.readError || before.content === after.content) return after;
+  return { ...after, liveUpdate: nextPreviewUpdate(before.content, after.content, before.liveUpdate) };
+}
+
 export function receiveDiffText(tab: DiffTab, side: DiffSide, result: TextReadResult, force?: boolean): DiffTab {
+  if (tab.comparison) return tab;
   const key = side === "left" ? "leftText" : "rightText";
   const previous = tab.reads?.[side];
   if (result.info && tab[key] === result.info.text && !previous?.error && previous?.force === force) return tab;
@@ -132,7 +162,8 @@ export function settlePanePreviews(p: PaneState, enabled = true): PaneState {
   return tabs ? { ...p, tabs } : p;
 }
 export const baseName = (p: string) => p.replace(/\\/g, "/").split("/").pop() ?? p;
-export const tabTitle = (t: Tab) => (t.kind === "doc" ? baseName(t.path) : `${baseName(t.left)} ↔ ${baseName(t.right)}`);
+export const tabTitle = (t: Tab) => t.kind === "doc" ? baseName(t.path)
+  : t.comparison ? `${baseName(t.right)}（${comparisons[t.comparison].title}）` : `${baseName(t.left)} ↔ ${baseName(t.right)}`;
 
 /** 同名の別ファイルにだけ、区別に必要な親フォルダを添える。 */
 export function tabParentLabels(tabs: Tab[]): ReadonlyMap<string, string> {

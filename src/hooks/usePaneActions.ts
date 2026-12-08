@@ -2,23 +2,25 @@ import { useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { type MenuItem } from "../components/Dialogs";
 import { type PaneCommand } from "../components/Pane";
-import { copyText, printWindow } from "../lib/api";
+import { copyText, printWindow, readCommitComparison } from "../lib/api";
 import { findTreeRevealTarget } from "../lib/fileTree";
 import { type Side } from "../lib/layout";
 import { RENDER_ALL, renderAllPending } from "../lib/markdown";
-import { activeTab, tabTitle } from "../lib/tabs";
+import { activeTab, COMPARE_EXTERNAL_AGAIN, comparisons, externalComparisonChanged, markExternalUpdate, tabTitle, textFormat } from "../lib/tabs";
 import { allTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
+import type { PreviousReadVersion } from "./useReadVersions";
 import { useTreeRevealTarget } from "./useTreeRevealTarget";
 import { type useWorkspace } from "./useWorkspace";
 
 export function usePaneActions(
-  { ws, wsRef, focusPane, updatePane, updateActiveTab, otherPane, splitTab, closeTab, closeOthers, closeTabsToRight, compareWithOther, moveTab }:
-    Pick<ReturnType<typeof useWorkspace>, "ws" | "wsRef" | "focusPane" | "updatePane" | "updateActiveTab" | "otherPane" | "splitTab" | "closeTab" | "closeOthers" | "closeTabsToRight" | "compareWithOther" | "moveTab">,
+  { ws, wsRef, focusPane, updatePane, updateActiveTab, otherPane, splitTab, closeTab, closeOthers, closeTabsToRight, compareWithOther, openDiff, moveTab }:
+    Pick<ReturnType<typeof useWorkspace>, "ws" | "wsRef" | "focusPane" | "updatePane" | "updateActiveTab" | "otherPane" | "splitTab" | "closeTab" | "closeOthers" | "closeTabsToRight" | "compareWithOther" | "openDiff" | "moveTab">,
   { root, tree, rootRef, treeRef }: Pick<ReturnType<typeof useFolder>, "root" | "tree" | "rootRef" | "treeRef">,
-  { revealInTree, onError }: {
+  { revealInTree, onError, previousVersion }: {
     revealInTree: (path: string) => void;
-    onError: (message: string) => void;
+    onError: (message: string | null) => void;
+    previousVersion: (path: string, current: string) => Promise<PreviousReadVersion>;
   },
 ) {
   const [commands, setCommands] = useState<Record<string, PaneCommand>>({});
@@ -30,6 +32,80 @@ export function usePaneActions(
   const openTabMenu = (paneId: string, tabIdx: number, x: number, y: number) => {
     const tab = wsRef.current.panes[paneId]?.tabs[tabIdx];
     if (tab) setMenu({ x, y, paneId, tabId: tab.id });
+  };
+
+  const documentIn = (paneId: string, tabId: string) => {
+    const tab = wsRef.current.panes[paneId]?.tabs.find((t) => t.id === tabId);
+    return tab?.kind === "doc" && !tab.readError ? tab : undefined;
+  };
+
+  const compareExternal = (paneId: string, tabId: string) => {
+    const tab = documentIn(paneId, tabId);
+    if (!tab?.external || tab.deleted) return;
+    updatePane(paneId, (p) => ({ ...p, tabs: p.tabs.map((t) => t === tab ? { ...tab, comparedExternal: tab.external } : t) }));
+    openDiff(paneId, tabId, {
+      comparison: "external", left: tab.path, right: tab.path,
+      leftText: tab.content, rightText: tab.external.text,
+    });
+    onError(null);
+  };
+
+  const resolveExternal = (paneId: string, keepMine: boolean) => {
+    updateActiveTab(paneId, (tab) => {
+      if (tab.kind !== "doc" || tab.deleted || !tab.external) return tab;
+      if (externalComparisonChanged(tab)) {
+        onError(COMPARE_EXTERNAL_AGAIN);
+        return tab;
+      }
+      const { external } = tab;
+      const format = textFormat(external);
+      const resolved = { ...tab, ...format, saved: external.text, external: undefined, comparedExternal: undefined };
+      onError(null);
+      if (!keepMine) return markExternalUpdate(tab, {
+        ...resolved, content: external.text, savedBom: undefined, liveUpdate: undefined,
+      });
+      return {
+        ...resolved,
+        ...(tab.savedBom !== undefined ? { bom: tab.bom, savedBom: external.bom === !!tab.bom ? undefined : external.bom } : {}),
+      };
+    });
+  };
+
+  const comparePrevious = async (paneId: string, tabId: string) => {
+    const tab = documentIn(paneId, tabId);
+    if (!tab || tab.deleted || tab.externalReadError) return;
+    try {
+      const current = tab.external?.text ?? tab.saved;
+      const previous = await previousVersion(tab.path, current);
+      if (documentIn(paneId, tabId)?.path !== tab.path) return;
+      if ("message" in previous) {
+        onError(previous.message);
+        return;
+      }
+      openDiff(paneId, tabId, {
+        comparison: "previous", left: tab.path, right: tab.path, leftText: previous.text, rightText: current,
+      });
+      onError(null);
+    } catch {
+      onError("前回読んだ版を読み込めませんでした。");
+    }
+  };
+
+  const compareCommit = async (paneId: string, tabId: string) => {
+    const tab = documentIn(paneId, tabId);
+    if (!tab || tab.deleted) return;
+    try {
+      const { committed, current } = await readCommitComparison(tab.path, tab.force);
+      if (documentIn(paneId, tabId)?.path !== tab.path) return;
+      openDiff(paneId, tabId, {
+        comparison: "commit", left: tab.path, right: tab.path, leftText: committed, rightText: current,
+      });
+      onError(null);
+    } catch (error) {
+      if (documentIn(paneId, tabId)?.path === tab.path) {
+        onError(typeof error === "string" ? error : "コミットの内容を読み込めませんでした。");
+      }
+    }
   };
 
   const buildMenu = () => {
@@ -58,6 +134,8 @@ export function usePaneActions(
         }),
         disabled: !treeTarget,
       },
+      { label: comparisons.previous.title, onClick: () => comparePrevious(paneId, tabId), disabled: !!(menuTab.readError || menuTab.deleted || menuTab.externalReadError) },
+      { label: comparisons.commit.title, onClick: () => compareCommit(paneId, tabId), disabled: !!(menuTab.readError || menuTab.deleted) },
       "sep",
     ] : [];
     return {
@@ -110,5 +188,5 @@ export function usePaneActions(
 
   const findInPane = (i: string) => setCommands((cs) => ({ ...cs, [i]: { type: "find", n: (cs[i]?.n ?? 0) + 1 } }));
 
-  return { commands, menu: buildMenu(), setMenu, openTabMenu, printPane, toggleMode, findInPane };
+  return { commands, menu: buildMenu(), setMenu, openTabMenu, printPane, toggleMode, findInPane, compareExternal, resolveExternal };
 }

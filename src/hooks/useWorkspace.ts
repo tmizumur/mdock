@@ -9,7 +9,7 @@ import { type PresetLayout, type Side, PRESET_COUNT, leaves, newNodeId, setSizes
 import { locateSearchMatch, type SearchLocation } from "../lib/folderSearch";
 import { type NavLocation, type NavState, emptyNav, goBack, goForward, recordNav } from "../lib/navHistory";
 import { createOpenRequests } from "../lib/openRequests";
-import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, activeTab, emptyPane, isDirty, isPreview, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
+import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, activeTab, COMPARE_EXTERNAL_AGAIN, emptyPane, externalComparisonChanged, isDirty, isPreview, markExternalUpdate, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
 import { type Workspace, activeAfterRemove, allTabs, cloneTab, closeTabIn, dropIfEmpty, mapPanes, mapTabs, newPaneId, resetLayoutIn, toggleSplitIn } from "../lib/workspace";
 
 type TreeClick = { path: string; pin: boolean; tabId?: string };
@@ -225,7 +225,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
         if (tab?.kind !== "doc" || tab.path !== path) return;
         const unchanged = sameDocDiskState(before, tab);
         if (unchanged && error) searchError = error.message;
-        const reloaded = unchanged && info ? receiveDocText(tab, info) : tab;
+        const reloaded = unchanged && info ? markExternalUpdate(tab, receiveDocText(tab, info)) : tab;
         from = navLocation(id);
         updatePane(id, (p) => withLocation(p, index, reloaded));
       } else {
@@ -304,6 +304,10 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
       setError("保存できませんでした。最初にファイルを読み込んでください。");
       return false;
     }
+    if (externalComparisonChanged(t)) {
+      setError(COMPARE_EXTERNAL_AGAIN);
+      return false;
+    }
     if (saving.current.has(t.path)) return false;
     saving.current.add(t.path);
     // 確認中にファイルの状態が変わったら、次の保存で確認し直す。
@@ -371,7 +375,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     } finally {
       saving.current.delete(t.path);
     }
-    const clear = { ...format, diskStamp, savedBom: undefined, lossy: undefined, external: undefined, externalReadError: undefined, deleted: false, readError: undefined };
+    const clear = { ...format, diskStamp, savedBom: undefined, lossy: undefined, external: undefined, comparedExternal: undefined, externalReadError: undefined, deleted: false, readError: undefined };
     const result = { info: { text, encoding: format.encoding ?? "UTF-8", bom: format.bom ?? false, lossy: false, diskStamp } };
     apply((w) =>
       mapTabs(w, (x): Tab => {
@@ -523,21 +527,28 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     return o[(o.indexOf(id) + 1) % o.length];
   };
 
+  const openDiff = (paneId: string, after: string, diff: Omit<DiffTab, "id" | "kind">) => {
+    const index = wsRef.current.panes[paneId]?.tabs.findIndex((t) => t.id === after) ?? -1;
+    if (index < 0) return;
+    const tab: DiffTab = { id: newId(), kind: "diff", ...diff };
+    const at = index + 1;
+    updatePane(paneId, (p) => ({ tabs: [...p.tabs.slice(0, at), tab, ...p.tabs.slice(at)], active: at }));
+    focusPane(paneId);
+  };
+
   /** このタブと、隣のペインで開いているファイルの差分を新しいタブで開く */
   const compareWithOther = (paneId: string, tabIdx: number) => {
     const op = otherPane(paneId);
     const a = wsRef.current.panes[paneId]?.tabs[tabIdx];
     const b = op ? activeTab(wsRef.current.panes[op]) : undefined;
     if (a?.kind !== "doc" || a.readError || b?.kind !== "doc" || b.readError) return;
-    const tab: DiffTab = {
-      id: newId(), kind: "diff", left: a.path, right: b.path, leftText: a.content, rightText: b.content,
+    openDiff(paneId, a.id, {
+      left: a.path, right: b.path, leftText: a.content, rightText: b.content,
       reads: {
         left: { force: a.force, error: a.deleted ? parseFileError({ code: "not_found" }) : undefined },
         right: { force: b.force, error: b.deleted ? parseFileError({ code: "not_found" }) : undefined },
       },
-    };
-    updatePane(paneId, (p) => ({ tabs: [...p.tabs.slice(0, tabIdx + 1), tab, ...p.tabs.slice(tabIdx + 1)], active: tabIdx + 1 }));
-    focusPane(paneId);
+    });
   };
 
   const newPresetIds = (w: Workspace, count: number) => ({
@@ -610,7 +621,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     ws, wsRef, apply, activeIdx, activeRef, order, scrolls, previewScrolls, focusPane, livePane,
     updatePane, updateActiveTab, openFile, retryRead, confirmDirty, clearTabs, saveTab,
     closeTab, closeActiveTab, closeOthers, closeTabsToRight, pin, moveTab, splitTab, splitWith, cycleTab, navigate, recordJump,
-    otherPane, compareWithOther, resetLayout, toggleSplit, onRenamed, onTreeOpen, onSplitResized,
+    otherPane, compareWithOther, openDiff, resetLayout, toggleSplit, onRenamed, onTreeOpen, onSplitResized,
   };
 }
 

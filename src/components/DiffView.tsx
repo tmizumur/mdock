@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { computeDiff } from "../lib/diffClient";
 import { countLines, foldRows, type Result, type Row } from "../lib/diffRows";
-import type { DiffTab } from "../lib/tabs";
+import { comparisons, type DiffTab } from "../lib/tabs";
 
 type ScrollProps = { initialScroll: number; onScroll: (top: number) => void };
 
@@ -32,11 +32,12 @@ export default function DiffView({ tab, initialScroll, onScroll, onExpand }: {
   }, [leftText, rightText]);
 
   const name = (p: string) => p.replace(/\\/g, "/").split("/").slice(-2).join("/");
+  const labels = tab.comparison && comparisons[tab.comparison];
   return (
     <div className="diff">
       <div className="diff-head">
         <span className="diff-file del" title={tab.left}>
-          {name(tab.left)}
+          {labels ? labels.left : name(tab.left)}
         </span>
         <span className="diff-stat">
           {diff && (
@@ -47,7 +48,7 @@ export default function DiffView({ tab, initialScroll, onScroll, onExpand }: {
           )}
         </span>
         <span className="diff-file add" title={tab.right}>
-          {name(tab.right)}
+          {labels ? labels.right : name(tab.right)}
         </span>
       </div>
       {diff ? (

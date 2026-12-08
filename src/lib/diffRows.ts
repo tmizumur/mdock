@@ -3,7 +3,7 @@ import { diffLines, type Change } from "diff";
 type Cell = { n: number; text: string } | null;
 export type Row = { left: Cell; right: Cell; kind: "same" | "change" | "del" | "add" };
 
-const splitLines = (s: string) => {
+export const splitLines = (s: string) => {
   const lines = s.split("\n");
   if (lines.length && lines[lines.length - 1] === "") lines.pop();
   return lines;

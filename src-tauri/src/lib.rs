@@ -2,6 +2,7 @@ mod exit;
 mod git;
 #[cfg(target_os = "macos")]
 mod macos_quit;
+mod read_versions;
 mod search;
 mod session_files;
 mod text_file;
@@ -1001,6 +1002,16 @@ async fn git_status(
     .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn read_commit_comparison(
+    path: String,
+    force: bool,
+) -> Result<git::CommitComparison, String> {
+    tauri::async_runtime::spawn_blocking(move || git::commit_comparison(Path::new(&path), force))
+        .await
+        .map_err(|_| "コミットの内容を読み込めませんでした。".to_string())?
+}
+
 // ---- 複数ウィンドウ ----
 
 /// 開いているウィンドウの一覧（windows.json）。再起動のときに全部開き直す。
@@ -1303,6 +1314,8 @@ pub fn run() {
             search_cancel,
             load_session,
             save_session,
+            read_versions::load_read_version,
+            read_versions::remember_read_version,
             load_settings,
             save_settings,
             create_entry,
@@ -1316,7 +1329,8 @@ pub fn run() {
             exit::relaunch_after_update,
             print_window,
             take_pending_opens,
-            git_status
+            git_status,
+            read_commit_comparison
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

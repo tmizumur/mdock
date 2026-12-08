@@ -24,6 +24,8 @@ type Props = {
 };
 
 const restoredScrolls = new WeakSet<NonNullable<DocTab["scrollTo"]>>();
+const isRendering = (el: HTMLElement) => !!el.querySelector(".markdown-body[data-rendering]");
+const atEnd = (el: HTMLElement) => el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 8 && !isRendering(el);
 
 /** プレビューと、右端の帯・検索バーをまとめたもの */
 export default function PreviewPane({ id, tab, initialScroll, onScroll, onScrollRestored, find, setFind, onOutline, onOpenLink, scrollerRef, eager }: Props) {
@@ -31,7 +33,7 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
   const body = scrollerRef ?? own;
   const [version, setVersion] = useState(0);
   const [result, setResult] = useState<FindResult>({ count: 0, tops: [] });
-  const { headings, metrics, current } = useOutline(body, version);
+  const { headings, metrics, current, changedTops } = useOutline(body, version);
   const [jumped, setJumped] = useState<{ heading: Heading; top: number }>();
   const jumpedIndex = jumped ? headings.indexOf(jumped.heading) : -1;
 
@@ -52,7 +54,7 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
   const stick = useRef(false);
   useLayoutEffect(() => {
     const el = body.current;
-    if (el && stick.current && !scrollerRef) el.scrollTop = el.scrollHeight;
+    if (el && stick.current && !scrollerRef && !isRendering(el)) el.scrollTop = el.scrollHeight;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version]);
 
@@ -66,7 +68,7 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
     window.dispatchEvent(new CustomEvent(RENDER_ALL, { detail: el.closest(".pane")?.getAttribute("data-pane") ?? null }));
     el.scrollTop = request.top;
     const restored = el.scrollTop;
-    stick.current = restored > 0 && restored + el.clientHeight >= el.scrollHeight - 8;
+    stick.current = atEnd(el);
     (onScrollRestored ?? onScroll)(restored);
     if (restored < request.top) {
       restoreTimer.current = window.setTimeout(() => {
@@ -106,7 +108,7 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
         onScroll={(e) => {
           const el = e.currentTarget;
           if (jumped && Math.abs(jumped.top - el.scrollTop) > 1) setJumped(undefined);
-          stick.current = el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+          stick.current = atEnd(el);
           onScroll(el.scrollTop);
         }}
       >
@@ -125,9 +127,17 @@ export default function PreviewPane({ id, tab, initialScroll, onScroll, onScroll
           onFindResult={setResult}
           onRendered={() => setVersion((v) => v + 1)}
           immediate={tab.content === tab.saved}
+          liveUpdate={tab.liveUpdate}
+          followTail={!scrollerRef}
+          onLiveScroll={(top) => {
+            cancelRestore();
+            const el = body.current;
+            stick.current = !!el && atEnd(el);
+            (onScrollRestored ?? onScroll)(top);
+          }}
         />
       </div>
-      <OverviewRuler headings={headings} metrics={metrics} marks={find.open ? result.tops : undefined} onScrollTo={scrollTo} />
+      <OverviewRuler headings={headings} metrics={metrics} marks={find.open ? result.tops : undefined} changedTops={changedTops} onScrollTo={scrollTo} />
     </div>
   );
 }

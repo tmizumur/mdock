@@ -15,6 +15,7 @@ import { useFolder } from "./hooks/useFolder";
 import { useLiveReload } from "./hooks/useLiveReload";
 import { useMenuActions } from "./hooks/useMenuActions";
 import { usePaneActions } from "./hooks/usePaneActions";
+import { useReadVersions } from "./hooks/useReadVersions";
 import { usePersist, useRestoreSession } from "./hooks/useSession";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { useFileOpen, useWindowTitle } from "./hooks/useWindowEvents";
@@ -22,7 +23,7 @@ import { useWorkspace, useWorkspaceDrop } from "./hooks/useWorkspace";
 import { useDragPos, useDrag } from "./lib/dnd";
 import { type LayoutNode } from "./lib/layout";
 import { clampSidebarWidth, PANES_MIN_WIDTH, restoreSidebarLayout, SIDEBAR_MIN_WIDTH, sidebarMaxWidth } from "./lib/sidebarWidth";
-import { type ViewMode, activeTab, emptyPane, tabParentLabels, textFormat } from "./lib/tabs";
+import { type ViewMode, activeTab, emptyPane, tabParentLabels } from "./lib/tabs";
 import { allTabs } from "./lib/workspace";
 
 const SIDEBAR_SEPARATOR_WIDTH = 1;
@@ -61,7 +62,8 @@ export default function App() {
   useWorkspaceDrop(workspace);
   const session = useRestoreSession(folder, workspace);
   const { ready, sidebarLayout, outlineHeight } = session;
-  const { schedulePersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError);
+  const readVersions = useReadVersions(ready, ws, setError);
+  const { schedulePersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError, readVersions.flush);
   useWindowTitle(root);
   const { refreshTree } = useLiveReload(ready, folder, workspace);
   const pickFiles = useFileOpen(ready, folder, workspace, setError);
@@ -90,6 +92,7 @@ export default function App() {
       fileTree.current?.revealPath(path);
     },
     onError: setError,
+    previousVersion: readVersions.previousVersion,
   });
   const { commands, menu, setMenu, openTabMenu, printPane } = paneActions;
   const toggleSearch = () => setSearchOpen((open) => !open);
@@ -133,27 +136,17 @@ export default function App() {
       onCloseTab={(k) => closeTab(i, k)}
       onPinTab={workspace.pin}
       onTabMenu={(k, x, y) => openTabMenu(i, k, x, y)}
-      onChange={(content) => updateActiveTab(i, (t) => (t.kind === "doc" ? { ...t, content } : t))}
+      onChange={(content) => updateActiveTab(i, (t) => (t.kind === "doc" && content !== t.content ? { ...t, content, liveUpdate: undefined } : t))}
       onMode={(mode: ViewMode) => updateActiveTab(i, (t) => (t.kind === "doc" ? { ...t, mode } : t))}
       onRetryRead={retryRead}
+      onCompareExternal={(id) => paneActions.compareExternal(i, id)}
       onSave={() => {
         const p = wsRef.current.panes[i];
         const t = p && activeTab(p);
         if (t) saveTab(t.id);
       }}
-      onReloadExternal={() =>
-        updateActiveTab(i, (t) =>
-          t.kind === "doc" && t.external ? { ...t, ...textFormat(t.external), content: t.external.text, saved: t.external.text, savedBom: undefined, external: undefined } : t,
-        )
-      }
-      onKeepMine={() => updateActiveTab(i, (t) => {
-        if (t.kind !== "doc" || !t.external) return t;
-        const format = textFormat(t.external);
-        return {
-          ...t, ...format, saved: t.external.text, external: undefined,
-          ...(t.savedBom !== undefined ? { bom: t.bom, savedBom: t.external.bom === !!t.bom ? undefined : t.external.bom } : {}),
-        };
-      })}
+      onReloadExternal={() => paneActions.resolveExternal(i, false)}
+      onKeepMine={() => paneActions.resolveExternal(i, true)}
       onOpenLink={(p, anchor, newTab) => openFile(p, i, { anchor, newTab, preview: true })}
       onPrint={() => printPane(i)}
       printTarget={activeIdx === i}

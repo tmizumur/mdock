@@ -81,7 +81,7 @@ export default function TabBar({ paneId, pane, tabParents, actions, onActivate, 
               role="tab"
               aria-selected={i === pane.active}
               className={`tab ${preview ? "preview" : ""} ${i === pane.active ? "on" : ""} ${draggingId === t.id ? "dragging" : ""} ${dropAt === i ? "drop-before" : ""} ${dropAt === pane.tabs.length && i === pane.tabs.length - 1 ? "drop-after" : ""}`}
-              title={t.kind === "doc" ? t.path : `${t.left}\n↔ ${t.right}`}
+              title={t.kind === "doc" ? t.path : t.comparison ? `${name}\n${t.right}` : `${t.left}\n↔ ${t.right}`}
               onPointerDown={(e) => {
                 if ((e.target as HTMLElement).closest(".tab-close")) return;
                 beginDrag(e, { kind: "tab", paneId, tabId: t.id, title: name });

@@ -5,7 +5,7 @@ import { saveWindowState, StateFlags } from "@tauri-apps/plugin-window-state";
 import { cancelAppExit, exitWindowReady, registerExitListener, saveSession, type ExitEvent, type ExitRequest } from "../lib/api";
 import { leaves } from "../lib/layout";
 import { restorePane, restoreSession, saveTabState } from "../lib/session";
-import { type DocTab, type PaneState, type Session, emptyPane, isDirty } from "../lib/tabs";
+import { type DocTab, type PaneState, type SavedTab, type Session, emptyPane, isDirty } from "../lib/tabs";
 import { allTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
 import { type useWorkspace } from "./useWorkspace";
@@ -53,6 +53,7 @@ export function usePersist(
   { activeIdx, activeRef, confirmDirty, scrolls, ws, wsRef }:
     Pick<ReturnType<typeof useWorkspace>, "activeIdx" | "activeRef" | "confirmDirty" | "scrolls" | "ws" | "wsRef">,
   setError: (error: string) => void,
+  flushReadVersions?: () => Promise<unknown>,
 ) {
   const [exiting, setExiting] = useState(false);
   const exitRequest = useRef<{ id: number; controller: AbortController } | null>(null);
@@ -63,11 +64,16 @@ export function usePersist(
     const panes: Session["panes"] = {};
     for (const id of leaves(w.layout)) {
       const p = w.panes[id] ?? emptyPane();
-      panes[id] = { active: p.active, tabs: p.tabs.map((t) => {
+      const tabs: SavedTab[] = [];
+      let active = 0;
+      p.tabs.forEach((t, index) => {
+        if (t.kind === "diff" && t.comparison) return;
+        if (index <= p.active) active = tabs.length;
         // 「保存しない」でも、別ウインドウでのキャンセルや更新失敗に備えて画面の下書きは残す。
         const tab = discardDrafts && t.kind === "doc" ? { ...t, content: t.saved, bom: t.savedBom ?? t.bom, savedBom: undefined } : t;
-        return saveTabState(tab, scrolls.current.get(t.id) ?? 0);
-      }) };
+        tabs.push(saveTabState(tab, scrolls.current.get(t.id) ?? 0));
+      });
+      panes[id] = { active, tabs };
     }
     const s: Session = {
       version: 4,
@@ -135,6 +141,8 @@ export function usePersist(
     };
     if (choice === "cancel" || !canContinue()) return false;
     try {
+      if (flushReadVersions) await flushReadVersions();
+      if (!canContinue()) return false;
       // 別ウインドウの確認や更新の失敗に備え、個別ファイルに復元元を書き出す。
       if (choice === "discard" || kind === "restart") {
         await persist();
