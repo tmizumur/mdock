@@ -16,6 +16,10 @@ export default defineConfig([
     },
   },
   {
+    files: ["e2e/**/*.mjs"],
+    languageOptions: { globals: globals.node },
+  },
+  {
     files: ["src/**/*.{ts,tsx}"],
     languageOptions: { globals: globals.browser },
     plugins: { "react-hooks": reactHooks },

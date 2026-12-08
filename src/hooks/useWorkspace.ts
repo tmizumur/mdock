@@ -10,6 +10,7 @@ import { locateSearchMatch, type SearchLocation } from "../lib/folderSearch";
 import { type NavLocation, type NavState, emptyNav, goBack, goForward, recordNav } from "../lib/navHistory";
 import { createOpenRequests } from "../lib/openRequests";
 import { invalidateRestoringTab, loadRestoredTab } from "../lib/session";
+import { applySavedFile } from "../lib/reload";
 import { type DiffSide, type DiffTab, type DocTab, type PaneState, type Tab, type TabScroll, activeTab, COMPARE_EXTERNAL_AGAIN, emptyPane, externalComparisonChanged, isDirty, isPreview, markExternalUpdate, newId, pinTab, receiveDiffText, receiveDocText, sameDocDiskState, settlePanePreviews, tabTitle, textFormat } from "../lib/tabs";
 import { type Workspace, activeAfterRemove, allTabs, cloneTab, closeTabIn, dropIfEmpty, mapPanes, mapTabs, newPaneId, resetLayoutIn, toggleSplitIn } from "../lib/workspace";
 
@@ -319,11 +320,7 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     // 確認中にファイルの状態が変わったら、次の保存で確認し直す。
     const currentForSave = () => {
       const current = allTabs(wsRef.current).find((x) => x.id === tabId);
-      if (signal?.aborted || current?.kind !== "doc" || current.path !== t.path || current.readError ||
-          current.saved !== t.saved || current.encoding !== t.encoding || current.bom !== t.bom ||
-          current.savedBom !== t.savedBom || current.diskStamp !== t.diskStamp ||
-          current.lossy !== t.lossy || current.external !== t.external ||
-          current.externalReadError !== t.externalReadError || current.deleted !== t.deleted) return undefined;
+      if (signal?.aborted || current?.kind !== "doc" || !sameDocDiskState(t, current)) return undefined;
       return current;
     };
     const confirmOverwrite = () => askDialog("外部で変更されたファイルを上書きしますか？", {
@@ -381,23 +378,13 @@ export function useWorkspace(ask: ReturnType<typeof useUnsavedDialog>["ask"], se
     } finally {
       saving.current.delete(t.path);
     }
-    const clear = { ...format, diskStamp, savedBom: undefined, lossy: undefined, external: undefined, comparedExternal: undefined, externalReadError: undefined, deleted: false, readError: undefined };
-    const result = { info: { text, encoding: format.encoding ?? "UTF-8", bom: format.bom ?? false, lossy: false, diskStamp } };
     apply((w) =>
       mapTabs(w, (x): Tab => {
         if (x.restore) {
           if (x.kind === "doc" ? x.path === t.path : x.left === t.path || x.right === t.path) invalidateRestoringTab(x);
           return x;
         }
-        if (x.kind === "doc" && x.path === t.path) {
-          if (x.id === tabId) return { ...x, saved: text, ...clear };
-          return receiveDocText(x, result.info);
-        }
-        if (x.kind === "diff" && (x.left === t.path || x.right === t.path)) {
-          const next = x.left === t.path ? receiveDiffText(x, "left", result, x.reads?.left?.force) : x;
-          return x.right === t.path ? receiveDiffText(next, "right", result, x.reads?.right?.force) : next;
-        }
-        return x;
+        return applySavedFile(x, { path: t.path, tabId, text, format, diskStamp });
       }),
     );
     return !isDirty(allTabs(wsRef.current).find((x) => x.id === tabId));

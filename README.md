@@ -76,6 +76,17 @@ npm run tauri dev      # 開発モードで起動
 npm run tauri build    # .app / .dmg を作成（src-tauri/target/release/bundle/）
 ```
 
+### テスト
+
+```bash
+npm test                               # フロントのテスト（vitest）
+(cd src-tauri && cargo test)           # Rust のテスト
+npm run e2e                            # 実アプリの E2E テスト（macOS のみ）
+npm run e2e -- --no-build              # ビルド済みのバイナリで E2E を実行
+```
+
+`npm run e2e` は `e2e` フィーチャー付きのデバッグビルドを作って起動し、「AI がファイルを書き換える → 未保存の編集 → 保存 → 再起動」を画面とディスクの両方で確かめます。識別子を `com.mdock.app.e2e` に変え、作業状態も一時フォルダに置くので、インストール済みの mdock の設定やウインドウの状態には触れません。起動したウインドウは終わると閉じ、一時ファイルも消えます。CI（macOS）でも PR ごとに実行します。
+
 ## 技術構成
 
 - [Tauri 2](https://tauri.app/)（Rust）: ファイル読み書き、フォルダ監視（notify）

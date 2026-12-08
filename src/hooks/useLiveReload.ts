@@ -3,8 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { type Entry, type TextInfo, norm, readDirs, readTextResult, readTree, statPaths, watchFiles } from "../lib/api";
 import { type FsChange, FILES_CHANGED, changeMatcher, dirsToReread, indexTree, irrelevantForTree, isMoveMatch, matchedAncestor, mergeRootEntries, pathKey, sameEntries, spliceTree } from "../lib/liveReload";
+import { forcedPaths, reloadTab } from "../lib/reload";
 import { RESTORED_TAB_CHANGED, invalidateRestoringTab, moveRestoringDoc, trackRestoringMove } from "../lib/session";
-import { type DocTab, type Tab, isDirty, markExternalUpdate, receiveDiffText, receiveDocText, sameDocDiskState } from "../lib/tabs";
+import { type DocTab, type Tab, isDirty } from "../lib/tabs";
 import { allTabs, filesOf, mapTabs } from "../lib/workspace";
 import { type useFolder } from "./useFolder";
 import { type useWorkspace } from "./useWorkspace";
@@ -53,15 +54,7 @@ export function useLiveReload(
         return g;
       });
       const before = new Map(tabs.map((t) => [t.id, t]));
-      const forced = new Set<string>();
-      for (const tab of tabs) {
-        if (tab.restore) continue;
-        if (tab.kind === "doc" && tab.force) forced.add(tab.path);
-        if (tab.kind === "diff") {
-          if (tab.reads?.left?.force) forced.add(tab.left);
-          if (tab.reads?.right?.force) forced.add(tab.right);
-        }
-      }
+      const forced = forcedPaths(tabs);
       for (const tab of restoringMoves) if (tab.force) forced.add(tab.path);
       const update = Promise.all(targets.map((p) => readTextResult(p, forced.has(p)))).then(async (results) => {
         const indexes = new Map(targets.map((p, i) => [p, i]));
@@ -106,38 +99,7 @@ export function useLiveReload(
               return to?.info.text === t.saved && resultFor(t.path) ? moveRestoringDoc(t, to.path, to.info) : t;
             }
             // 読み込み中に保存や手動の再読み込みが完了したタブは上書きしない。
-            const prior = before.get(t.id);
-            if (!prior || prior.restore) return t;
-            if (t.kind === "diff") {
-              if (prior.kind !== "diff" || t.comparison) return t;
-              let next = t;
-              for (const side of ["left", "right"] as const) {
-                const path = t[side];
-                const key = side === "left" ? "leftText" : "rightText";
-                const result = resultFor(path);
-                const previous = t.reads?.[side];
-                const force = forced.has(path) || undefined;
-                if (!result || prior[side] !== path || prior[key] !== t[key] || prior.reads?.[side] !== previous) continue;
-                if (result.info || previous?.error || result.error.code === "not_found" || result.error.code === "large_file" || result.error.code === "too_large") {
-                  next = receiveDiffText(next, side, result, result.info ? force : previous?.force);
-                }
-              }
-              return next;
-            }
-            if (prior.kind !== "doc" || !sameDocDiskState(prior, t)) return t;
-            const result = resultFor(t.path);
-            const force = forced.has(t.path) || undefined;
-            if (!result) return t;
-            if (result.info) return markExternalUpdate(t, receiveDocText(t, result.info, force));
-            const to = moved.get(t.path);
-            if (to && !t.readError) return { ...receiveDocText(t, to.info, force), path: to.path };
-            if (result.error.code === "not_found" && !t.readError) {
-              return t.deleted ? t : { ...t, deleted: true, external: undefined, comparedExternal: undefined };
-            }
-            if (isDirty(t) && !t.readError) {
-              return { ...t, deleted: false, external: undefined, externalReadError: result.error };
-            }
-            return { ...t, deleted: false, external: undefined, externalReadError: undefined, readError: result.error };
+            return reloadTab(before.get(t.id), t, { resultFor, forced, moved });
           }),
         );
       });
