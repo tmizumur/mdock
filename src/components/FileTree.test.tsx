@@ -69,6 +69,18 @@ describe("ファイルツリーの選択同期", () => {
     expect(scrollToIndex).toHaveBeenCalledExactlyOnceWith(2, { align: "auto" });
   });
 
+  it("深い文書の親が複数回に分かれて読み込まれても選択行まで展開する", () => {
+    const sub = { ...folder, name: "sub", path: folder.path + "/sub", children: [], loaded: false };
+    const doc = { ...a, path: sub.path + "/a.md" };
+    show(doc.path, [{ ...folder, children: [], loaded: false }]);
+    expect(onLoadDirectory).toHaveBeenCalledWith(folder.path);
+
+    show(doc.path, [{ ...folder, children: [sub] }]);
+    expect(onLoadDirectory).toHaveBeenCalledWith(sub.path);
+    show(doc.path, [{ ...folder, children: [{ ...sub, loaded: true, children: [doc] }] }]);
+    expect(selected()).toBe(doc.name);
+  });
+
   it("ツリーにフォーカスがあれば選択だけを合わせ、⌘Enter だけが隣のペインに開く", () => {
     show(a.path);
     tree().focus();

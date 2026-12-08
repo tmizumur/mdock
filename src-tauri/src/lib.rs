@@ -1,5 +1,9 @@
+mod exit;
 mod git;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod search;
+mod session_files;
 mod text_file;
 mod watch;
 
@@ -9,12 +13,12 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
-use text_file::{DiskStamp, FileError, TextInfo};
+use text_file::{DiskStamp, ExpectedFile, FileError, TextInfo};
 
 /// フォルダツリーの1要素
 #[derive(Serialize)]
@@ -58,7 +62,8 @@ fn walk_dir(
     ancestors: &mut Vec<PathBuf>,
     max_depth: Option<usize>,
 ) -> Vec<Entry> {
-    if depth >= TREE_DEPTH || max_depth.is_some_and(|limit| depth >= limit) {
+    let limit = max_depth.unwrap_or(TREE_DEPTH).min(TREE_DEPTH);
+    if depth >= limit {
         return vec![];
     }
     let Ok(real) = dir.canonicalize() else {
@@ -87,9 +92,7 @@ fn walk_dir(
             if is_dir && SKIP_DIRS.contains(&name.as_str()) {
                 return None;
             }
-            let deferred = is_dir
-                && depth + 1 < TREE_DEPTH
-                && max_depth.is_some_and(|limit| depth + 1 >= limit);
+            let deferred = is_dir && depth + 1 >= limit;
             let children = if is_dir && !deferred {
                 walk_dir(&path, depth + 1, ancestors, max_depth)
             } else {
@@ -159,7 +162,6 @@ fn read_subtree(dir: &Path, root: &Path, max_depth: Option<usize>) -> Option<Vec
         .skip(1)
         .take_while(|p| p.starts_with(root))
         .collect();
-    let depth = parents.len();
     for parent in parents.into_iter().rev() {
         let real = parent.canonicalize().ok()?;
         if ancestors.contains(&real) {
@@ -167,8 +169,7 @@ fn read_subtree(dir: &Path, root: &Path, max_depth: Option<usize>) -> Option<Vec
         }
         ancestors.push(real);
     }
-    let limit = max_depth.map(|limit| depth.saturating_add(limit));
-    Some(walk_dir(dir, depth, &mut ancestors, limit))
+    Some(walk_dir(dir, 0, &mut ancestors, max_depth))
 }
 
 #[cfg(test)]
@@ -185,6 +186,40 @@ mod tests {
         let entries = walk(&root.0, 0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "note.md");
+    }
+
+    #[test]
+    fn rename_changes_case_without_replacing_a_distinct_entry() {
+        let root = super::text_file::tests::TempDir::new();
+        let from = root.0.join("a.md");
+        let to = root.0.join("A.md");
+        fs::write(&from, "source").unwrap();
+        if !to.exists() {
+            // 大文字小文字を区別するボリュームでは、両方のファイルを同時に作れる。
+            fs::write(&to, "destination").unwrap();
+            let error = super::rename_exclusive(&from, &to).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+            assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
+            fs::remove_file(&to).unwrap();
+        }
+        super::rename_exclusive(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "source");
+        let entry = fs::read_dir(&root.0).unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.file_name(), "A.md");
+    }
+
+    #[test]
+    fn rename_keeps_both_files_when_the_destination_exists() {
+        let root = super::text_file::tests::TempDir::new();
+        let from = root.0.join("a.md");
+        let to = root.0.join("b.md");
+        fs::write(&from, "source").unwrap();
+        fs::write(&to, "destination").unwrap();
+        let error = super::rename_exclusive(&from, &to).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "destination");
     }
 
     #[test]
@@ -243,6 +278,24 @@ mod tests {
 
         let full = super::read_subtree(&dir, &root.0, None).unwrap();
         assert_eq!(full[0].children[0].children[0].name, "deep.md");
+    }
+
+    #[test]
+    fn folders_at_the_tree_depth_limit_can_be_expanded() {
+        let root = super::text_file::tests::TempDir::new();
+        let boundary = (0..super::TREE_DEPTH).fold(root.0.clone(), |dir, _| dir.join("nested"));
+        fs::create_dir_all(boundary.join("sub")).unwrap();
+        fs::write(boundary.join("sub/note.md"), "").unwrap();
+
+        let entries = walk(&root.0, 0);
+        let mut folder = &entries[0];
+        for _ in 1..super::TREE_DEPTH {
+            folder = &folder.children[0];
+        }
+        assert_eq!(folder.loaded, Some(false));
+        assert!(folder.children.is_empty());
+        let expanded = super::read_subtree(folder.path.as_ref(), &root.0, Some(2)).unwrap();
+        assert_eq!(expanded[0].children[0].name, "note.md");
     }
 
     #[test]
@@ -402,16 +455,18 @@ async fn write_text(
     content: String,
     encoding: Option<String>,
     bom: Option<bool>,
-    expected: Option<DiskStamp>,
+    expected: Option<ExpectedFile>,
+    recreate_parent: Option<String>,
 ) -> Result<DiskStamp, FileError> {
     tauri::async_runtime::spawn_blocking(move || {
-        text_file::write(
-            Path::new(&path),
-            &content,
-            encoding.as_deref(),
-            bom.unwrap_or(false),
-            expected,
-        )
+        let path = Path::new(&path);
+        let encoding = encoding.as_deref();
+        let bom = bom.unwrap_or(false);
+        if let Some(parent) = recreate_parent {
+            text_file::write_recreating_parent(path, &content, encoding, bom, Path::new(&parent))
+        } else {
+            text_file::write(path, &content, encoding, bom, expected)
+        }
     })
     .await
     .map_err(FileError::other)?
@@ -578,13 +633,69 @@ fn rename_entry(
     if to == from {
         return Ok(to.to_string_lossy().to_string());
     }
-    // 大文字小文字だけの変更（a.md → A.md）は同じファイルとして扱われるので、存在確認をしない
-    let same_file = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
-    if to.exists() && !same_file {
-        return Err("同じ名前のファイルかフォルダがあります".into());
-    }
-    fs::rename(&from, &to).map_err(|e| e.to_string())?;
+    rename_exclusive(&from, &to).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "同じ名前のファイルかフォルダがあります".to_owned(),
+        std::io::ErrorKind::Unsupported => "この場所では安全に名前を変更できません。".to_owned(),
+        _ => error.to_string(),
+    })?;
     Ok(to.to_string_lossy().to_string())
+}
+
+/// 同じ項目の表記変更は許し、別の項目があれば名前変更と一体で拒否する。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let old = CString::new(from.as_os_str().as_bytes())?;
+    let new = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
+    }
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    };
+    let old = wide(from)?;
+    let new = wide(to)?;
+    if unsafe { MoveFileW(old.as_ptr(), new.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_exclusive(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// ゴミ箱へ移動する（完全には削除しない）
@@ -607,9 +718,13 @@ fn trash_entry(window: WebviewWindow, roots: State<Roots>, path: String) -> Resu
 /// アプリの状態（開いていたフォルダ・ファイルなど）や設定の保存先。
 /// アプリを更新しても消えない場所（~/Library/Application Support/com.mdock.app/）に置く。
 fn config_file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+    Ok(config_dir(app)?.join(name))
+}
+
+fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join(name))
+    Ok(dir)
 }
 
 /// 書き込み途中で終了しても壊れないよう、一時ファイルに書いてから置き換える
@@ -629,14 +744,33 @@ fn session_name(label: &str) -> String {
 }
 
 #[tauri::command]
-fn load_session(app: AppHandle, window: WebviewWindow) -> Result<Option<String>, String> {
-    let path = config_file(&app, &session_name(window.label()))?;
-    Ok(fs::read_to_string(path).ok())
+fn load_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<exit::ExitState>,
+) -> Result<Option<String>, String> {
+    state.load_session(
+        &config_dir(&app)?,
+        &session_name(window.label()),
+        &app.package_info().version.to_string(),
+    )
 }
 
 #[tauri::command]
-fn save_session(app: AppHandle, window: WebviewWindow, json: String) -> Result<(), String> {
-    write_atomic(&config_file(&app, &session_name(window.label()))?, &json)
+fn save_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<exit::ExitState>,
+    json: String,
+    request_id: Option<u32>,
+) -> Result<(), String> {
+    state.save_session(
+        &config_dir(&app)?,
+        window.label(),
+        &app.package_info().version.to_string(),
+        json,
+        request_id,
+    )
 }
 
 /// 文字サイズ・本文幅・折り返しなど、アプリ全体の設定（settings.json）。変わったら全ウィンドウに知らせる。
@@ -825,15 +959,6 @@ fn save_window_list(app: &AppHandle, list: &[String]) {
     }
 }
 
-/// ⌘Q などで終了中か（終了で閉じたウィンドウは、次回も開き直すため一覧から消さない）
-#[derive(Default)]
-struct Quitting(AtomicBool);
-
-#[tauri::command]
-fn cancel_quit(quitting: State<Quitting>) {
-    quitting.0.store(false, Ordering::SeqCst);
-}
-
 fn create_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
     let mut cfg = app
         .config()
@@ -848,7 +973,9 @@ fn create_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
 }
 
 /// ⌘N: 新しいウィンドウを開く（ウィンドウごとに別のフォルダを開ける）
-fn new_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+fn new_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let state = app.state::<exit::ExitState>();
+    let _opening = state.opening()?;
     let label = format!(
         "w{}",
         std::time::SystemTime::now()
@@ -856,7 +983,7 @@ fn new_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    let w = create_window(app, &label)?;
+    let w = create_window(app, &label).map_err(|e| e.to_string())?;
     let mut list: Vec<String> = app.webview_windows().keys().cloned().collect();
     list.sort();
     save_window_list(app, &list);
@@ -866,7 +993,7 @@ fn new_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 // ウィンドウの作成は、同期コマンドの中だとデッドロックすることがあるので async にする
 #[tauri::command]
 async fn open_new_window(app: AppHandle) -> Result<(), String> {
-    new_window(&app).map(|_| ()).map_err(|e| e.to_string())
+    new_window(&app).map(|_| ())
 }
 
 /// 印刷（macOS の印刷ダイアログから PDF にも保存できる）
@@ -931,7 +1058,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .hide_others()
         .show_all()
         .separator()
-        .quit()
+        .item(
+            &MenuItemBuilder::with_id("quit", "Mdock を終了")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?,
+        )
         .build()?;
     let mut file = SubmenuBuilder::new(app, "ファイル");
     for &entry in FILE_ITEMS {
@@ -1026,7 +1157,7 @@ fn on_menu(app: &AppHandle, id: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         // ウィンドウの位置・サイズ・最大化状態を保存して、次の起動時に戻す（ウィンドウごと）
@@ -1037,7 +1168,7 @@ pub fn run() {
         .manage(WatchState::default())
         .manage(Roots::default())
         .manage(FolderSearches::default())
-        .manage(Quitting::default())
+        .manage(exit::ExitState::default())
         .manage(PendingOpen::default())
         .menu(build_menu)
         .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
@@ -1048,8 +1179,18 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview
+                    .state::<exit::ExitState>()
+                    .page_started(webview.label());
+            }
+        })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                exit::request_close(window);
+            } else if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
                 let label = window.label().to_string();
                 app.state::<WatchState>().0.lock().unwrap().remove(&label);
@@ -1063,8 +1204,9 @@ pub fn run() {
                 {
                     generation.fetch_add(1, Ordering::Relaxed);
                 }
-                // 終了ではなくウィンドウを閉じただけなら、そのウィンドウは次回開き直さない（最後の1枚は残す）
-                if !app.state::<Quitting>().0.load(Ordering::SeqCst) {
+                // 復元後に閉じる操作を承認したウィンドウだけを、次回の復元対象から外す。
+                let state = app.state::<exit::ExitState>();
+                if state.destroyed(&label) {
                     let mut rest: Vec<String> = app
                         .webview_windows()
                         .keys()
@@ -1074,10 +1216,10 @@ pub fn run() {
                     if !rest.is_empty() {
                         rest.sort();
                         save_window_list(app, &rest);
-                        if let Ok(p) = config_file(app, &session_name(&label))
+                        if let Ok(dir) = config_dir(app)
                             && label != "main"
                         {
-                            let _ = fs::remove_file(p);
+                            state.remove_session(&dir, &session_name(&label));
                         }
                     }
                 }
@@ -1102,47 +1244,44 @@ pub fn run() {
             rename_entry,
             trash_entry,
             open_new_window,
-            cancel_quit,
+            exit::register_exit_listener,
+            exit::prepare_app_exit,
+            exit::exit_window_ready,
+            exit::cancel_app_exit,
+            exit::relaunch_after_update,
             print_window,
             take_pending_opens,
             git_status
         ])
         .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(|app, event| match &event {
-            // ⌘Q で終了するとき: すぐには終わらず、各ウィンドウに「閉じる」を送る。
-            // 画面側で未保存の変更を確認し（保存 / 保存しない / キャンセル）、全部閉じたら終了する。
-            tauri::RunEvent::ExitRequested { code, api, .. } => {
-                let windows = app.webview_windows();
-                if windows.is_empty() {
-                    return;
-                }
-                app.state::<Quitting>().0.store(true, Ordering::SeqCst);
-                if code.is_none() {
-                    api.prevent_exit();
-                    for w in windows.values() {
-                        let _ = w.close();
-                    }
-                }
+        .expect("error while running tauri application");
+    #[cfg(target_os = "macos")]
+    macos_quit::install(app.handle()).expect("failed to install macOS termination handler");
+    app.run(|app, event| match &event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if !app.webview_windows().is_empty() && !app.state::<exit::ExitState>().exiting() {
+                api.prevent_exit();
+                exit::request_quit(app, None);
             }
-            // Finder でダブルクリック・「このアプリで開く」・Dock へのドロップ
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            tauri::RunEvent::Opened { urls } => {
-                let paths: Vec<String> = urls
-                    .iter()
-                    .filter_map(|u| u.to_file_path().ok())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-                if paths.is_empty() {
-                    return;
-                }
-                app.state::<PendingOpen>().0.lock().unwrap().extend(paths);
-                // 起動中なら前面のウィンドウに知らせる（起動直後は画面側が take_pending_opens で受け取る）
-                if let Some(w) = focused_window(app) {
-                    let _ = w.emit_to(w.label(), "open-paths", ());
-                    let _ = w.set_focus();
-                }
+        }
+        // Finder でダブルクリック・「このアプリで開く」・Dock へのドロップ
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        tauri::RunEvent::Opened { urls } => {
+            let paths: Vec<String> = urls
+                .iter()
+                .filter_map(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            if paths.is_empty() {
+                return;
             }
-            _ => {}
-        });
+            app.state::<PendingOpen>().0.lock().unwrap().extend(paths);
+            // 起動中なら前面のウィンドウに知らせる（起動直後は画面側が take_pending_opens で受け取る）
+            if let Some(w) = focused_window(app) {
+                let _ = w.emit_to(w.label(), "open-paths", ());
+                let _ = w.set_focus();
+            }
+        }
+        _ => {}
+    });
 }

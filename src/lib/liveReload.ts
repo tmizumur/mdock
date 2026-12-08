@@ -13,8 +13,9 @@ declare global {
   }
 }
 
-/** パスの比較用の形（macOS は大文字小文字を区別しないので小文字にそろえる） */
-export const pathKey = (p: string) => norm(p).replace(/\/+$/, "").toLowerCase();
+const treePath = (p: string) => norm(p).replace(/\/+$/, "");
+/** 大文字小文字を無視して比較するときのキー */
+export const pathKey = (p: string) => treePath(p).toLowerCase();
 
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/"));
 
@@ -53,21 +54,45 @@ export function irrelevantForTree(root: string, path: string): boolean {
   return segs.some((s) => SKIP.has(s) || s === ".DS_Store");
 }
 
-export function indexTree(tree: Entry[]): Map<string, Entry> {
-  const m = new Map<string, Entry>();
+type TreeIndex = { get(path: string): Entry | undefined };
+
+export function indexTree(tree: Entry[]): TreeIndex {
+  const exact = new Map<string, Entry>();
+  const folded = new Map<string, Entry | null>();
   const walk = (es: Entry[]) => {
     for (const e of es) {
-      m.set(pathKey(e.path), e);
+      const key = treePath(e.path);
+      const parent = parentOf(key);
+      const siblingKey = parent + key.slice(parent.length).toLowerCase();
+      exact.set(key, e);
+      folded.set(siblingKey, folded.has(siblingKey) ? null : e);
       if (e.is_dir) walk(e.children);
     }
   };
   walk(tree);
-  return m;
+  const root = tree.length ? parentOf(treePath(tree[0].path)) : "";
+  const rootDepth = root.split("/").length;
+  return {
+    get(path) {
+      const key = treePath(path);
+      const entry = exact.get(key);
+      if (entry || !pathKey(key).startsWith(pathKey(root) + "/")) return entry;
+      // 先に親フォルダの表記を解決し、別の枝の同名ファイルを拾わない。
+      let parent = root;
+      let match: Entry | undefined;
+      for (const name of key.split("/").slice(rootDepth)) {
+        match = exact.get(`${parent}/${name}`) ?? folded.get(`${parent}/${name.toLowerCase()}`) ?? undefined;
+        if (!match) return undefined;
+        parent = treePath(match.path);
+      }
+      return match;
+    },
+  };
 }
 
 /** 新しく現れたパスで保存済みの内容が一致するか */
-export function isMoveMatch(previous: ReadonlyMap<string, Entry>, path: string, saved: string, text: string): boolean {
-  return !previous.has(pathKey(path)) && saved.trim() !== "" && text === saved;
+export function isMoveMatch(previous: TreeIndex, path: string, saved: string, text: string): boolean {
+  return !previous.get(path) && saved.trim() !== "" && text === saved;
 }
 
 /** 一度に部分的に読み直すフォルダの上限。これより多ければ全体を読み直す */
@@ -81,36 +106,32 @@ const MAX_DIRS = 30;
  */
 export function dirsToReread(
   root: string,
-  index: Map<string, Entry>,
+  index: TreeIndex,
   changed: string[],
   stats: Map<string, Stat>,
 ): string[] | "all" {
   const rootKey = pathKey(root);
   const dirs = new Map<string, string>();
-  const rootPath = norm(root).replace(/\/+$/, "");
-  /** p を含むフォルダのうち、ツリーにある一番近いもの（無ければ開いたフォルダ） */
+  /** p を含むフォルダのうち、ツリーにある一番近いもの */
   const nearestDir = (p: string) => {
-    for (let d = parentOf(norm(p)); ; d = parentOf(d)) {
-      const dk = pathKey(d);
-      if (dk.length <= rootKey.length) return rootPath;
-      const entry = index.get(dk);
-      if (entry?.is_dir) return entry.path;
+    for (let d = parentOf(treePath(p)); pathKey(d).length > rootKey.length; d = parentOf(d)) {
+      const entry = index.get(d);
+      if (entry?.is_dir) return entry;
     }
   };
   for (const c of changed) {
-    const k = pathKey(c);
-    if (k === rootKey) return "all";
-    const e = index.get(k);
-    const st = stats.get(k);
+    if (pathKey(c) === rootKey) return "all";
+    const e = index.get(c);
+    const st = stats.get(c);
     if (e && st?.exists && e.is_dir === st.is_dir) {
       if (!e.is_dir || e.loaded === false) continue;
-      dirs.set(k, e.path);
+      dirs.set(treePath(e.path), e.path);
       continue;
     }
     const d = nearestDir(c);
-    if (pathKey(d) === rootKey) return "all";
-    if (index.get(pathKey(d))?.loaded === false) continue;
-    dirs.set(pathKey(d), d);
+    if (!d) return "all";
+    if (d.loaded === false) continue;
+    dirs.set(treePath(d.path), d.path);
   }
   // 上のフォルダを読み直すなら、その中は読み直さなくてよい
   const keys = [...dirs.keys()].sort();
@@ -139,20 +160,18 @@ export function sameEntries(a: Entry[], b: Entry[]): boolean {
  * dir がツリーに見つからなければ null。
  */
 export function spliceTree(tree: Entry[], dir: string, children: Entry[], onlyUnloaded = false): Entry[] | null {
-  const target = pathKey(dir);
   let found = false;
   const visit = (es: Entry[]): Entry[] => {
     let changed = false;
     const out = es.map((e) => {
       if (!e.is_dir) return e;
-      const k = pathKey(e.path);
-      if (k === target) {
+      if (e.path === dir) {
         found = true;
         if (e.loaded !== false && (onlyUnloaded || sameEntries(e.children, children))) return e;
         changed = true;
         return { ...e, children, loaded: true };
       }
-      if (target.startsWith(k + "/")) {
+      if (dir.startsWith(e.path + "/") || dir.startsWith(e.path + "\\")) {
         const next = visit(e.children);
         if (next !== e.children) {
           changed = true;

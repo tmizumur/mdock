@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type Entry = {
   name: string;
@@ -13,6 +13,7 @@ export type TextInfo = { text: string; encoding: string; bom: boolean; lossy: bo
 export type TextFormat = { encoding?: string; bom?: boolean };
 const fileErrorMessages = {
   not_found: "ファイルが見つかりません。",
+  missing_parent: "保存先のフォルダが見つかりません。",
   permission_denied: "ファイルへのアクセス権限がありません。",
   is_directory: "フォルダです。",
   not_regular_file: "通常のファイルではありません。",
@@ -23,7 +24,7 @@ const fileErrorMessages = {
   changed_on_disk: "ファイルが外部で変更されました。",
   other: "ファイルの操作中にエラーが発生しました。",
 };
-export type FileError = { code: keyof typeof fileErrorMessages; message: string; size?: number };
+export type FileError = { code: keyof typeof fileErrorMessages; message: string; size?: number; parent?: string };
 
 export function parseFileError(error: unknown): FileError {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string" &&
@@ -33,7 +34,8 @@ export function parseFileError(error: unknown): FileError {
       ? error.message : fileErrorMessages[code];
     const size = "size" in error && typeof error.size === "number" && Number.isSafeInteger(error.size) && error.size >= 0
       ? error.size : undefined;
-    return { code, message, size };
+    const parent = code === "missing_parent" && "parent" in error && typeof error.parent === "string" ? error.parent : undefined;
+    return { code, message, size, parent };
   }
   return { code: "other", message: fileErrorMessages.other };
 }
@@ -41,8 +43,8 @@ export function parseFileError(error: unknown): FileError {
 export const readTree = (root: string, maxDepth?: number) => invoke<Entry[]>("read_tree", { root, maxDepth });
 export const readTextInfo = (path: string, force = false) => invoke<TextInfo>("read_text", { path, force });
 export const readText = async (path: string) => (await readTextInfo(path)).text;
-export const writeText = (path: string, content: string, format: TextFormat = {}, expected?: DiskStamp) =>
-  invoke<DiskStamp>("write_text", { path, content, ...format, expected });
+export const writeText = (path: string, content: string, format: TextFormat = {}, expected?: DiskStamp | "missing", recreateParent?: string) =>
+  invoke<DiskStamp>("write_text", { path, content, ...format, expected, recreateParent });
 
 export type TextReadResult = { info: TextInfo; error?: undefined } | { info?: undefined; error: FileError };
 export async function readTextResult(path: string, force = false): Promise<TextReadResult> {
@@ -82,7 +84,7 @@ export function resolvePath(baseFile: string, rel: string): string {
 }
 
 export const loadSession = () => invoke<string | null>("load_session");
-export const saveSession = (json: string) => invoke<void>("save_session", { json });
+export const saveSession = (json: string, requestId?: number) => invoke<void>("save_session", { json, requestId });
 export const loadSettings = () => invoke<string | null>("load_settings");
 export const saveSettings = (json: string) => invoke<void>("save_settings", { json });
 
@@ -103,7 +105,14 @@ export const trashEntry = (path: string) => invoke<void>("trash_entry", { path }
 
 // ---- ウィンドウ・印刷・Finder から開かれたファイル ----
 export const openNewWindow = () => invoke<void>("open_new_window");
-export const cancelQuit = () => invoke<void>("cancel_quit");
+export type ExitRequest = { type: "prepare"; id: number; kind: "window" | "quit" | "restart" };
+export type ExitEvent = ExitRequest | { type: "resume"; id: number } | { type: "error"; message: string };
+export const registerExitListener = (onMessage: (message: ExitEvent) => void) =>
+  invoke<void>("register_exit_listener", { handler: new Channel(onMessage) });
+export const exitWindowReady = (id: number, approved: boolean) => invoke<void>("exit_window_ready", { id, approved });
+export const prepareAppExit = (updateVersion?: string) => invoke<number | null>("prepare_app_exit", { updateVersion });
+export const cancelAppExit = (id: number) => invoke<void>("cancel_app_exit", { id });
+export const relaunchAfterUpdate = (id: number) => invoke<void>("relaunch_after_update", { id });
 export const printWindow = () => invoke<void>("print_window");
 export const takePendingOpens = () => invoke<string[]>("take_pending_opens");
 

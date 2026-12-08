@@ -12,10 +12,13 @@ export function useMenuActions(
   printPane: ReturnType<typeof usePaneActions>["printPane"],
   setSettingsOpen: (open: boolean) => void,
   toggleSearch: () => void,
+  quit: () => void,
+  isExiting: () => boolean,
 ) {
   // メニュー（⌘W・⌘O・⌘S など）から呼ばれる操作。最新の状態を使うため ref 経由で呼ぶ
   const actions = useRef<Record<string, () => void>>({});
   actions.current = {
+    quit,
     "open-file": pickFiles,
     "open-folder": pickFolder,
     "search-folder": toggleSearch,
@@ -32,6 +35,7 @@ export function useMenuActions(
   // メニューのキー（アクセラレータ）とアプリのキー処理の両方が同じキーを受け取っても、1回だけ実行する
   const last = useRef<{ id: string; at: number; source: "key" | "menu" } | null>(null);
   const run = useRef((id: string, source: "key" | "menu") => {
+    if (isExiting()) return;
     const now = performance.now();
     const l = last.current;
     if (l && l.id === id && l.source !== source && now - l.at < 400) return;
@@ -45,5 +49,5 @@ export function useMenuActions(
     };
   }, [run]);
 
-  return { actions, run };
+  return { actions, run, isExiting };
 }

@@ -12,7 +12,7 @@ export function useShortcuts(
   { livePane, activeRef, cycleTab, wsRef, toggleSplit, splitTab, focusPane, splitWith, navigate, recordJump }:
     Pick<ReturnType<typeof useWorkspace>, "livePane" | "activeRef" | "cycleTab" | "wsRef" | "toggleSplit" | "splitTab" | "focusPane" | "splitWith" | "navigate" | "recordJump">,
   { findInPane, toggleMode }: Pick<ReturnType<typeof usePaneActions>, "findInPane" | "toggleMode">,
-  { actions, run }: ReturnType<typeof useMenuActions>,
+  { actions, run, isExiting }: ReturnType<typeof useMenuActions>,
   updateSettings: ReturnType<typeof useSettings>["update"],
   setSettingsOpen: (open: boolean) => void,
   setError: (error: string | null) => void,
@@ -39,7 +39,7 @@ export function useShortcuts(
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // アプリのショートカットは ⌘ だけ（Control-E などは入力欄・エディタの操作に任せる）
-      if (!e.metaKey || e.ctrlKey) return;
+      if (!e.metaKey || e.ctrlKey || isExiting()) return;
       const k = e.key.toLowerCase();
       if (k === "," && !e.shiftKey) {
         // ⌘,: 設定（メニューのショートカットが先に受け取ることが多いが、念のため）
@@ -112,7 +112,7 @@ export function useShortcuts(
     };
     // マウスの戻る／進むボタン
     const onMouse = (e: MouseEvent) => {
-      if (e.button !== 3 && e.button !== 4) return;
+      if (isExiting() || (e.button !== 3 && e.button !== 4)) return;
       e.preventDefault();
       run(e.button === 3 ? "back" : "forward", "key");
     };

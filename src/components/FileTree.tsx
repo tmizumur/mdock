@@ -63,8 +63,6 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
   const [expandTop, setExpandTop] = useState(true);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<string | null>(null);
-  const entriesRef = useRef(entries);
-  entriesRef.current = entries;
   const [creating, setCreating] = useState<Creating | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -75,6 +73,15 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     () => treeRows(entries, root, { open, expandTop, creating }),
     [entries, root, open, expandTop, creating],
   );
+
+  // 全体の再読み込みや深い文書への移動で、展開中のフォルダが未読になった場合も読み込む。
+  useEffect(() => {
+    for (const row of rows) {
+      if (row.kind === "entry" && row.entry.loaded === false && isFolderOpen(row.entry.path, row.depth, open, expandTop)) {
+        onLoadDirectory(row.entry.path);
+      }
+    }
+  }, [rows, open, expandTop, onLoadDirectory]);
 
   useImperativeHandle(ref, () => ({
     measureWidth() {
@@ -134,14 +141,11 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
 
   const toggle = (e: Entry, depth: number, value = !isOpen(e, depth)) => {
     setOpen((o) => ({ ...o, [e.path]: value }));
-    if (value && e.loaded === false) onLoadDirectory(e.path);
   };
 
   // ---- ファイル操作 ----
   const startCreate = (dir: string, isDir: boolean) => {
     setOpen((o) => ({ ...o, [dir]: true }));
-    const row = rows[indexOf(dir)];
-    if (row?.kind === "entry" && row.entry.loaded === false) onLoadDirectory(dir);
     setCreating({ dir, isDir });
   };
   const commitCreate = async (name: string) => {
@@ -262,15 +266,6 @@ export default function FileTree({ ref, root, entries, openPaths, activePath, on
     if (parents.length) {
       setOpen((o) => (parents.every((d, depth) => isFolderOpen(d, depth, o, expandTop))
         ? o : { ...o, ...Object.fromEntries(parents.map((d) => [d, true])) }));
-      // まだ読んでいないフォルダは読む（大きなフォルダの遅延読み込み）
-      const unloaded = (list: Entry[]): void => {
-        for (const e of list) {
-          if (!e.is_dir || !parents.includes(norm(e.path))) continue;
-          if (e.loaded === false) onLoadDirectory(e.path);
-          else unloaded(e.children);
-        }
-      };
-      unloaded(entriesRef.current);
     }
     if (!scroller.current?.contains(document.activeElement)) reveal.current = activePath;
     // eslint-disable-next-line react-hooks/exhaustive-deps

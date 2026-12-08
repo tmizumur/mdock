@@ -7,6 +7,7 @@ import Outline from "./components/Outline";
 import StatusBar from "./components/StatusBar";
 import WindowBar from "./components/WindowBar";
 import SettingsDialog from "./components/SettingsDialog";
+import { prepareAppExit } from "./lib/api";
 import { useGitStatus } from "./lib/git";
 import { ContextMenu, useUnsavedDialog } from "./components/Dialogs";
 import { useSettings } from "./lib/settings";
@@ -56,7 +57,7 @@ export default function App() {
   useWorkspaceDrop(workspace);
   const session = useRestoreSession(folder, workspace);
   const { ready, sidebarLayout } = session;
-  const { schedulePersist, flush } = usePersist(session, folder, workspace, ask);
+  const { schedulePersist, exiting, exitRequest } = usePersist(session, folder, workspace, setError);
   useWindowTitle(root);
   const { watchKey, watchedFiles, refreshTree } = useLiveReload(ready, folder, workspace);
   const pickFiles = useFileOpen(ready, folder, workspace, setError);
@@ -65,7 +66,8 @@ export default function App() {
   const { commands, menu, setMenu, openTabMenu, printPane } = paneActions;
   const closeSearch = useCallback(() => setSearchOpen(false), []);
   const toggleSearch = () => setSearchOpen((open) => !open);
-  const actions = useMenuActions(workspace, pickFiles, pickFolder, printPane, setSettingsOpen, toggleSearch);
+  const quit = () => prepareAppExit().catch((e) => setError(`終了の確認に失敗しました。 ${e}`));
+  const actions = useMenuActions(workspace, pickFiles, pickFolder, printPane, setSettingsOpen, toggleSearch, quit, () => exitRequest.current !== null);
   useShortcuts(workspace, paneActions, actions, updateSettings, setSettingsOpen, setError);
 
   useEffect(() => {
@@ -174,7 +176,7 @@ export default function App() {
   };
 
   return (
-    <div className="app" style={{ "--doc-font-size": `${settings.fontSize}px` } as React.CSSProperties}>
+    <div className="app" inert={exiting} style={{ "--doc-font-size": `${settings.fontSize}px` } as React.CSSProperties}>
       <WindowBar
         root={root}
         branch={git.branch}
@@ -192,7 +194,6 @@ export default function App() {
         onLayout={resetLayout}
         onToggleSplit={toggleSplit}
         onSettings={() => setSettingsOpen(true)}
-        beforeRestart={flush}
       />
 
       {ready && (
