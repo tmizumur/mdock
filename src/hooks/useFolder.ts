@@ -20,7 +20,6 @@ export function useFolder(
     setTreeState(t);
   }, []);
   const rootRef = useRef<string | null>(null);
-  const [watchedRoot, setWatchedRoot] = useState<string | null>(null);
   const openRequest = useRef(0);
   const folderLoadRef = useRef<FolderLoad | null>(null);
 
@@ -40,12 +39,10 @@ export function useFolder(
       rootRef.current = dir;
       setRootState(dir);
       setTree(entries);
-      setWatchedRoot(null);
       if (!restoring) setError(null);
       load.pending = (async () => {
         try {
           await watchFolder(dir);
-          if (folderLoadRef.current?.request === request) setWatchedRoot(dir);
         } catch (e) {
           if (!restoring && folderLoadRef.current?.request === request) setError(`フォルダを監視できませんでした: ${e}`);
         }
@@ -87,5 +84,5 @@ export function useFolder(
     if (typeof dir === "string") await openFolder(dir, true);
   };
 
-  return { root, rootRef, tree, treeRef, setTree, folderLoadRef, watchedRoot, openFolder, pickFolder, loadDirectory };
+  return { root, rootRef, tree, treeRef, setTree, folderLoadRef, openFolder, pickFolder, loadDirectory };
 }

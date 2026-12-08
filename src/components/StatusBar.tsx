@@ -3,7 +3,6 @@ import { isMarkdown } from "../lib/api";
 import type { Tab } from "../lib/tabs";
 
 type Props = {
-  live: boolean;
   branch: string | null;
   modified: number;
   added: number;
@@ -13,14 +12,13 @@ type Props = {
 
 const format = new Intl.NumberFormat("ja-JP");
 
-export default function StatusBar({ live, branch, modified, added, tab, fontSize }: Props) {
+export default function StatusBar({ branch, modified, added, tab, fontSize }: Props) {
   const content = tab?.kind === "doc" && !tab.readError ? tab.content : undefined;
   const count = useMemo(() => content === undefined ? null : Array.from(content.replace(/\s/g, "")).length, [content]);
   const path = tab?.kind === "doc" ? tab.path : tab && `${tab.left} ↔ ${tab.right}`;
 
   return (
     <footer className="status-bar" aria-label="ステータスバー">
-      <span className="live-status"><i className={live ? "on" : ""} aria-hidden="true" />{live ? "ライブ反映中" : "ライブ反映なし"}</span>
       {branch && (
         <>
           <span className="status-branch" title={branch}>{branch}</span>

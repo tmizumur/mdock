@@ -619,10 +619,7 @@ body.dragging-item, body.dragging-item * { cursor: grabbing !important; user-sel
   background: var(--bg-side); border-top: 1px solid var(--border); color: var(--fg-faint);
   font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; user-select: none;
 }
-.live-status { display: inline-flex; align-items: center; gap: 5px; }
-.live-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-faint); }
-.live-status i.on, .status-added { color: var(--git-added); }
-.live-status i.on { background: currentColor; }
+.status-added { color: var(--git-added); }
 .status-modified { color: var(--git-modified); }
 .status-branch, .status-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .status-branch { max-width: 18%; }

@@ -484,14 +484,15 @@ struct FolderSearches(Mutex<HashMap<String, Arc<AtomicU64>>>);
 #[tauri::command]
 async fn search_folder(
     window: WebviewWindow,
-    roots: State<'_, Roots>,
     root: String,
     query: String,
     case_sensitive: bool,
     regex: bool,
     max_results: Option<usize>,
+    paths: Option<Vec<PathBuf>>,
 ) -> Result<search::SearchResults, String> {
     let (registered, generation, current) = {
+        let roots = window.state::<Roots>();
         let folders = roots.0.lock().unwrap();
         let registered = folders
             .get(window.label())
@@ -507,18 +508,30 @@ async fn search_folder(
         (registered, generation, current)
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let actual = fs::canonicalize(&registered).map_err(|e| e.to_string())?;
+        let actual = fs::canonicalize(&registered)
+            .map_err(|e| format!("フォルダを検索できませんでした。 {e}"))?;
         if !actual.is_dir() || fs::canonicalize(root).ok().as_ref() != Some(&actual) {
             return Err("開いているフォルダだけを検索できます".into());
         }
+        let paths = paths.map(|paths| {
+            paths
+                .iter()
+                .filter_map(|path| {
+                    path.strip_prefix(&registered)
+                        .or_else(|_| path.strip_prefix(&actual))
+                        .ok()
+                        .map(|relative| actual.join(relative))
+                })
+                .collect()
+        });
         let mut results = search::search(
             &actual,
             &query,
             case_sensitive,
             regex,
             max_results.unwrap_or(search::DEFAULT_MAX_RESULTS),
-            &generation,
-            current,
+            paths,
+            || generation.load(Ordering::Relaxed) != current,
         )?;
         results.rebase_paths(&registered);
         Ok(results)
@@ -812,7 +825,7 @@ fn start_watch(
     label: &str,
     root: Option<&Path>,
     files: Vec<PathBuf>,
-) -> Result<watch::FolderWatch, String> {
+) -> Result<(watch::FolderWatch, Option<String>), String> {
     // 開いたフォルダがリポジトリの途中なら、上にある .git も監視する（コミットやステージでも git の状態を更新するため）
     let extra: Vec<PathBuf> = root
         .and_then(git::find_git_dir)
@@ -861,9 +874,9 @@ fn watch_folder(
     }
     let mut map = state.0.lock().unwrap();
     let files = map.remove(&label).map(|w| w.files).unwrap_or_default();
-    let w = start_watch(&app, &label, Some(Path::new(&root)), files.clone())?;
+    let (w, error) = start_watch(&app, &label, Some(Path::new(&root)), files.clone())?;
     map.insert(label, WindowWatch { watch: w, files });
-    Ok(())
+    error.map_or(Ok(()), Err)
 }
 
 /// 開いているファイルの一覧を伝える。フォルダの外のファイル（ドロップで開いたものなど）も監視する。
@@ -882,8 +895,9 @@ fn watch_files(
         w.files = files;
     } else if !files.is_empty() {
         // フォルダを開いていないウィンドウ
-        let w = start_watch(&app, &label, None, files.clone())?;
+        let (w, error) = start_watch(&app, &label, None, files.clone())?;
         map.insert(label, WindowWatch { watch: w, files });
+        return error.map_or(Ok(()), Err);
     }
     Ok(())
 }

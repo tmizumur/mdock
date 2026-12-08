@@ -5,7 +5,9 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import FolderSearch from "../components/FolderSearch";
 import { type TextReadResult, readTextResult, writeText } from "../lib/api";
+import { cancelFolderSearch, searchFolder } from "../lib/folderSearch";
 import { restorePane } from "../lib/session";
 import { activeTab, isDirty, isPreview } from "../lib/tabs";
 import { useFolder } from "./useFolder";
@@ -19,6 +21,11 @@ vi.mock("../lib/api", async (importOriginal) => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn() }));
+vi.mock("../lib/folderSearch", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/folderSearch")>(),
+  cancelFolderSearch: vi.fn(),
+  searchFolder: vi.fn(),
+}));
 
 const setError = vi.fn();
 const askUnsaved = vi.fn();
@@ -30,14 +37,16 @@ const success = (text: string, lossy = false): TextReadResult => ({
 const readError = { code: "invalid_encoding", message: "文字コードを判定できません。" } as const;
 
 describe("ワークスペースの読み込みと保存", () => {
+  let host: HTMLDivElement;
   let view: Root;
   let workspace: ReturnType<typeof useWorkspace>;
 
-  function Harness({ previewTabs = true }: { previewTabs?: boolean }) {
+  function Harness({ previewTabs = true, search = false }: { previewTabs?: boolean; search?: boolean }) {
     workspace = useWorkspace(askUnsaved, setError, previewTabs);
     const folder = useFolder(workspace, setError);
     useLiveReload(false, folder, workspace);
-    return null;
+    return search ? <FolderSearch root="/work" onClose={() => {}}
+      onOpen={(path, line, otherPane) => workspace.onTreeOpen(path, otherPane, false, line)} /> : null;
   }
 
   function activeDoc() {
@@ -67,8 +76,10 @@ describe("ワークスペースの読み込みと保存", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.resetAllMocks();
     vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(cancelFolderSearch).mockResolvedValue(undefined);
     vi.mocked(writeText).mockResolvedValue(savedStamp);
-    view = createRoot(document.createElement("div"));
+    host = document.createElement("div");
+    view = createRoot(host);
     act(() => view.render(<Harness />));
   });
 
@@ -146,12 +157,60 @@ describe("ワークスペースの読み込みと保存", () => {
     vi.mocked(readTextResult).mockResolvedValue(success("本文"));
     await act(() => workspace.openFile("/link.md", "p0", { anchor: "見出し", preview: true }));
     expect(activeDoc()).toMatchObject({ anchor: { id: "見出し" }, preview: true });
-    await act(() => workspace.onTreeOpen("/search.md", false, false, { line: 2, column: 1, length: 1, query: "本", matchText: "本" }));
+    vi.mocked(readTextResult).mockResolvedValueOnce(success("前置き\n改行\n本文"));
+    await act(() => workspace.onTreeOpen("/search.md", false, false, { line: 2, column: 0, length: 1, query: "本", matchText: "本" }));
     expect(activeDoc()).toMatchObject({ path: "/search.md", line: { line: 2 }, preview: true });
     await act(() => workspace.openFile("/link-new.md", "p0", { newTab: true, preview: true }));
     await act(() => workspace.openFile("/finder.md", "p0", { newTab: true }));
     await act(() => workspace.onTreeOpen("/created.md", false, false, undefined, "create"));
     expect(paneTabs()).toEqual([["/search.md", true], ["/link-new.md", false], ["/finder.md", false], ["/created.md", false]]);
+  });
+
+  it("検索の更新が先に終わっても、最新の本文と一致行を一緒に反映する", async () => {
+    const path = "/work/note.md";
+    const oldText = "一致\n元の末尾";
+    const newText = "前置き\n別の段落\n一致";
+    const results = (line: number) => ({ count: 1, truncated: false, files: [{
+      path, relativePath: "note.md", matches: [{ line, text: "一致", start: 0, end: 2, column: 0, length: 2 }],
+    }] });
+    vi.mocked(readTextResult).mockResolvedValue(success(oldText));
+    await treeOpen(path);
+    const tabId = activeDoc().id;
+    act(() => view.render(<Harness search />));
+    const input = host.querySelector("input")!;
+    vi.mocked(searchFolder).mockResolvedValueOnce(results(0)).mockResolvedValueOnce(results(2));
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "一致");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(host.querySelector(".folder-search-match")).not.toBeNull();
+
+    let finishReload!: (result: TextReadResult) => void;
+    vi.mocked(readTextResult).mockReturnValueOnce(new Promise((resolve) => { finishReload = resolve; }));
+    const onChange = vi.mocked(listen).mock.calls[0][1];
+    await act(() => onChange({ id: 1, event: "fs-change", payload: { paths: [path] } }));
+    expect(searchFolder).toHaveBeenLastCalledWith("/work", "一致", false, false, [path]);
+    expect(activeDoc()).toMatchObject({ content: oldText, line: undefined });
+
+    vi.mocked(readTextResult).mockResolvedValueOnce(success(newText));
+    await act(() => host.querySelector<HTMLButtonElement>(".folder-search-match")!.click());
+    expect(activeDoc()).toMatchObject({ id: tabId, content: newText, saved: newText, line: { line: 2, column: 0 } });
+
+    await act(() => finishReload(success(oldText)));
+    expect(activeDoc()).toMatchObject({ content: newText, line: { line: 2 } });
+  });
+
+  it.each([
+    { draft: "下書きの一行目\n下書きの二行目\nここに一致", line: { line: 2, column: 3 } },
+    { draft: "下書きで削除した", line: undefined },
+  ])("検索結果を開くときに下書きで一致を確かめる（$draft）", async ({ draft, line }) => {
+    await editFile();
+    act(() => workspace.updateActiveTab("p0", (t) => ({ ...t, content: draft })));
+    vi.mocked(readTextResult).mockResolvedValueOnce(success("一致"));
+    await act(() => workspace.onTreeOpen("/note.md", false, false, { line: 0, column: 0, length: 2, query: "一致", matchText: "一致" }));
+    expect(activeDoc()).toMatchObject({ content: draft, saved: "保存済み", external: { text: "一致" }, line });
+    expect(setError).toHaveBeenLastCalledWith(line ? null : "一致箇所が見つかりませんでした。");
   });
 
   it("履歴で開き直すときは前面のタブを固定したタブで置き換える", async () => {

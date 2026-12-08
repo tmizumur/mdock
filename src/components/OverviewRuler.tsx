@@ -23,6 +23,8 @@ export function useOutline(scroller: React.RefObject<HTMLDivElement | null>, ver
       const hs = Array.from(sc.querySelectorAll<HTMLElement>(".markdown-body :is(h1, h2, h3, h4, h5, h6)")).map((el) => ({
         level: Number(el.tagName[1]),
         text: el.textContent?.trim() ?? "",
+        name: el.dataset.headingName,
+        line: Number(el.dataset.headingLine ?? el.closest<HTMLElement>("[data-line]")?.dataset.line ?? 0),
         top: el.getBoundingClientRect().top - base,
       }));
       setHeadings(hs);

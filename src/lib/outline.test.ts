@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { outlineRows, visibleCurrent } from "./outline";
+import { outlineRows, restoreFolds, visibleCurrent } from "./outline";
 
-const h = (level: number, text: string) => ({ level, text });
+const h = (level: number, text: string, line = 0) => ({ level, text, line });
 // 0 概要 / 1  導入 / 2   背景 / 3  手順 / 4 付録 / 5  用語
 const headings = [h(1, "概要"), h(2, "導入"), h(3, "背景 Setup"), h(2, "手順"), h(1, "付録"), h(2, "用語 setup")];
 
@@ -28,5 +28,32 @@ describe("アウトラインの行", () => {
     expect(visibleCurrent(headings, rows, 2)).toBe(0);
     expect(visibleCurrent(headings, rows, 5)).toBe(5);
     expect(visibleCurrent(headings, rows, -1)).toBe(-1);
+  });
+});
+
+describe("見出しの変更後の折りたたみ", () => {
+  const before = [h(1, "同じ章", 5), h(1, "同じ章", 10)];
+  const saved = { headings: before, indices: new Set([1]) };
+
+  it("前に別の見出しが増えても、同名の二つ目を折りたたむ", () => {
+    const next = [h(1, "追加", 0), h(1, "同じ章", 10), h(1, "同じ章", 15)];
+    expect(restoreFolds(saved, next)).toEqual(new Set([2]));
+  });
+
+  it("同名の見出しが増えたときは、元の行に近い見出しを選ぶ", () => {
+    const next = [h(1, "同じ章", 6), h(1, "同じ章", 11), h(1, "同じ章", 20)];
+    expect(restoreFolds(saved, next)).toEqual(new Set([1]));
+    expect(restoreFolds(saved, [h(1, "別の章", 10)])).toEqual(new Set());
+  });
+
+  it("別の章に同名の見出しが前置されても、元の章を折りたたむ", () => {
+    const before = [h(1, "章A", 0), h(2, "手順", 2), h(3, "詳細", 3)];
+    const next = [
+      h(1, "新章", 0), h(2, "手順", 2), h(3, "詳細", 3),
+      h(1, "章A", 10), h(2, "手順", 12), h(3, "詳細", 13),
+    ];
+    const folds = restoreFolds({ headings: before, indices: new Set([1]) }, next);
+    expect(folds).toEqual(new Set([4]));
+    expect(outlineRows(next, "", folds).map((row) => row.index)).toEqual([0, 1, 2, 3, 4]);
   });
 });
